@@ -1,0 +1,372 @@
+mod mac;
+mod network;
+mod processes;
+mod ui;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
+use ratatui::{Terminal, backend::CrosstermBackend};
+use std::{
+    collections::VecDeque,
+    io::{self, IsTerminal},
+    time::{Duration, Instant},
+};
+use sysinfo::System;
+
+#[derive(Default, Debug)]
+struct Thermal {
+    hot: Option<u8>,
+    mean: Option<u8>,
+    battery: Option<u8>,
+    pressure: usize,
+}
+#[derive(Default, Clone, Copy)]
+struct Point {
+    cpu: u8,
+    gpu: Option<u8>,
+    hot: Option<u8>,
+    mem: u8,
+    down: Option<u64>,
+    up: Option<u64>,
+}
+struct Task {
+    pid: u32,
+    name: String,
+    cpu: Option<f32>,
+    mem: u64,
+}
+#[derive(Default)]
+struct Data {
+    model: String,
+    history: VecDeque<Point>,
+    half_cell: bool,
+    cores: Vec<u8>,
+    thermal: Thermal,
+    used: u64,
+    total: u64,
+    swap: u64,
+    procs: Vec<Task>,
+}
+#[derive(Default)]
+struct View {
+    design: usize,
+    hide_tasks: bool,
+    paused: bool,
+    sort_mem: bool,
+    scroll: usize,
+    filter: String,
+    editing: bool,
+    eco: bool,
+    help: bool,
+}
+struct Monitor {
+    sys: System,
+    net: network::Network,
+    sensors: mac::Sensors,
+    last: Instant,
+    processes: Option<processes::Processes>,
+    ticks_to_scan: u8,
+}
+impl Monitor {
+    fn new() -> Self {
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        Self {
+            sys,
+            sensors: mac::Sensors::new(),
+            net: network::Network::new(),
+            last: Instant::now(),
+            processes: None,
+            ticks_to_scan: 0,
+        }
+    }
+    fn update(&mut self, d: &mut Data, v: &View, show_tasks: bool) {
+        self.sys.refresh_cpu_usage();
+        self.sys.refresh_memory();
+        let dt = self.last.elapsed().as_secs_f64().max(0.001);
+        self.last = Instant::now();
+        let (down, up) = self.net.sample(dt);
+        d.total = self.sys.total_memory();
+        d.used = self.sys.used_memory();
+        d.swap = self.sys.used_swap();
+        d.thermal = self.sensors.thermal();
+        d.cores.clear();
+        d.cores
+            .extend(self.sys.cpus().iter().map(|c| c.cpu_usage().round() as u8));
+        if d.model.is_empty() {
+            d.model = self
+                .sys
+                .cpus()
+                .first()
+                .map_or("Mac", |c| c.brand())
+                .to_string();
+        }
+        d.record(Point {
+            cpu: self.sys.global_cpu_usage().round() as u8,
+            gpu: self.sensors.gpu(),
+            hot: d.thermal.hot,
+            mem: (100 * d.used / d.total.max(1)) as u8,
+            down,
+            up,
+        });
+        if !show_tasks {
+            self.processes = None;
+            d.procs.clear();
+        } else if self.processes.is_none() || self.ticks_to_scan == 0 {
+            // The first scan establishes a baseline. Get a CPU delta on the next tick.
+            self.ticks_to_scan = if self.processes.is_none() { 0 } else { 3 };
+            self.processes.get_or_insert_default().refresh(&mut d.procs);
+            d.sort(v.sort_mem);
+        } else {
+            self.ticks_to_scan -= 1;
+        }
+    }
+}
+impl Data {
+    fn record(&mut self, point: Point) {
+        // Fill the rightmost Braille cell left to right before shifting the graph.
+        // The queue length alone stops tracking the phase once it reaches capacity.
+        self.half_cell = self.history.is_empty() || !self.half_cell;
+        if self.history.len() == 240 {
+            self.history.pop_front();
+        }
+        self.history.push_back(point);
+    }
+    fn visible(&self, width: u16) -> impl Iterator<Item = &Point> {
+        let dots = (2 * usize::from(width)).saturating_sub(usize::from(self.half_cell));
+        self.history.iter().rev().take(dots)
+    }
+
+    fn sort(&mut self, mem: bool) {
+        self.procs.sort_unstable_by(|a, b| {
+            if mem || (a.cpu.is_none() && b.cpu.is_none()) {
+                b.mem.cmp(&a.mem)
+            } else {
+                b.cpu.unwrap_or(-1.).total_cmp(&a.cpu.unwrap_or(-1.))
+            }
+            .then_with(|| a.pid.cmp(&b.pid))
+        });
+    }
+}
+
+impl View {
+    fn interval(&self) -> Duration {
+        Duration::from_secs(if self.eco { 2 } else { 1 })
+    }
+    fn matches(&self, t: &Task) -> bool {
+        if self.filter.is_empty() {
+            return true;
+        }
+        let needle = self.filter.as_bytes();
+        if needle[0].is_ascii_digit() && t.pid.to_string().contains(&self.filter) {
+            return true;
+        }
+        if t.name.is_ascii() {
+            t.name
+                .as_bytes()
+                .windows(needle.len())
+                .any(|s| s.eq_ignore_ascii_case(needle))
+        } else {
+            t.name.to_lowercase().contains(&self.filter)
+        }
+    }
+    fn task_count(&self, data: &Data) -> usize {
+        if self.filter.is_empty() {
+            data.procs.len()
+        } else {
+            data.procs.iter().filter(|t| self.matches(t)).count()
+        }
+    }
+    // Returns true only when the user explicitly quits.
+    fn key(&mut self, key: KeyEvent, data: &mut Data, rows: usize) -> bool {
+        use KeyCode::*;
+        if key.kind == KeyEventKind::Release {
+            return false;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == Char('c') {
+            return true;
+        }
+        if self.help {
+            self.help = false;
+            return key.code == Char('q');
+        }
+        if self.editing {
+            match key.code {
+                Esc => {
+                    self.filter.clear();
+                    self.editing = false;
+                }
+                Enter => self.editing = false,
+                Backspace => {
+                    self.filter.pop();
+                }
+                Char(c) if !c.is_control() && self.filter.len() < 64 => {
+                    self.filter.extend(c.to_lowercase())
+                }
+                _ => {}
+            }
+            self.scroll = 0;
+            return false;
+        }
+        let last = || self.task_count(data).saturating_sub(rows);
+        match key.code {
+            Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.scroll = 0;
+            }
+            Char('q') | Esc => return true,
+            Char('?') => self.help = true,
+            Char('t') => self.design = (self.design + 1) % 3,
+            Char('p') => {
+                self.hide_tasks = !self.hide_tasks;
+                self.scroll = 0;
+            }
+            Char('e') => self.eco = !self.eco,
+            Char(' ') => self.paused = !self.paused,
+            Char('/') => {
+                self.hide_tasks = false;
+                self.editing = true;
+            }
+            Char('s') => {
+                self.sort_mem = !self.sort_mem;
+                data.sort(self.sort_mem);
+                self.scroll = 0;
+            }
+            Up | PageUp => {
+                self.scroll =
+                    self.scroll
+                        .min(last())
+                        .saturating_sub(if key.code == Up { 1 } else { rows })
+            }
+            Down | PageDown => {
+                self.scroll = (self.scroll + if key.code == Down { 1 } else { rows }).min(last())
+            }
+            Home => self.scroll = 0,
+            End => self.scroll = last(),
+            _ => {}
+        }
+        false
+    }
+}
+
+struct RestoreTerminal;
+
+impl Drop for RestoreTerminal {
+    fn drop(&mut self) {
+        ratatui::restore();
+    }
+}
+
+fn run(mut v: View) -> io::Result<()> {
+    enable_raw_mode()?;
+    let _restore = RestoreTerminal;
+    crossterm::execute!(io::stdout(), EnterAlternateScreen)?;
+    // Ratatui flushes after every frame. Batch the small ANSI writes until then.
+    let writer = io::BufWriter::with_capacity(32 * 1024, io::stdout());
+    let mut terminal = Terminal::new(CrosstermBackend::new(writer))?;
+    let mut monitor = Monitor::new();
+    let mut d = Data::default();
+    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+    monitor.update(&mut d, &v, ui::shows_tasks(terminal.get_frame().area(), &v));
+    let mut next = Instant::now() + v.interval();
+    let mut history_interval = v.interval();
+    loop {
+        if !v.paused && Instant::now() >= next {
+            // Start a fresh graph after a long pause or a change of timescale.
+            let gap = monitor.last.elapsed() > v.interval() * 2;
+            if gap {
+                monitor.processes = None;
+            }
+            if history_interval != v.interval() || gap {
+                d.history.clear();
+                history_interval = v.interval();
+            }
+            next = Instant::now() + v.interval();
+            monitor.update(&mut d, &v, ui::shows_tasks(terminal.get_frame().area(), &v));
+        }
+        let frame = terminal.draw(|frame| ui::render(frame.buffer_mut(), &d, &v))?;
+        if !ui::full(frame.area) {
+            // Keep the query when a split shrinks, but never type into an invisible editor.
+            v.editing = false;
+        }
+        if !v.paused && !event::poll(next.saturating_duration_since(Instant::now()))? {
+            continue;
+        }
+        // SSH can deliver many keystrokes in one packet. Apply queued keys in order
+        // and redraw once, with a bound so a long paste cannot starve sampling.
+        for _ in 0..64 {
+            let Event::Key(key) = event::read()? else {
+                break;
+            };
+            let was_hidden = v.hide_tasks;
+            let interval = v.interval();
+            if key.code == KeyCode::Char('/') && !v.editing && !ui::full(frame.area) {
+                break;
+            }
+            if v.key(key, &mut d, ui::task_rows(frame.area, &v)) {
+                return Ok(());
+            }
+            if was_hidden && !v.hide_tasks {
+                monitor.ticks_to_scan = 0;
+            }
+            if v.interval() != interval {
+                next = monitor.last + v.interval();
+            }
+            if !event::poll(Duration::ZERO)? {
+                break;
+            }
+        }
+    }
+}
+
+const HELP: &str = "ptop  ·  Apple Silicon system monitor
+
+Usage: ptop [--quiet | --scope] [--eco] [--no-processes] [--once]
+
+  --quiet          Fine traces and fewer borders
+  --scope          Expanded temperature history
+  --eco            Sample every 2 seconds, processes every 8 seconds
+  --no-processes   Skip process scans entirely
+  --once           Print a single reading (automatic when piped)
+  -h, --help       Show usage
+  -V, --version    Show version
+
+Press ? for shortcuts or q to quit.";
+
+fn main() -> io::Result<()> {
+    let mut v = View::default();
+    let mut once = !io::stdout().is_terminal() || !io::stdin().is_terminal();
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--once" => once = true,
+            "--eco" => v.eco = true,
+            "--quiet" if v.design == 0 => v.design = 1,
+            "--scope" if v.design == 0 => v.design = 2,
+            "--no-processes" => v.hide_tasks = true,
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("ptop {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            _ => {
+                eprintln!("ptop: invalid or conflicting option {arg:?}. Try ptop --help.");
+                std::process::exit(2)
+            }
+        }
+    }
+    // A forced SSH PTY with no local terminal may report zero rows and columns.
+    if once || matches!(crossterm::terminal::size(), Ok((0, _) | (_, 0))) {
+        let mut m = Monitor::new();
+        let mut d = Data::default();
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        m.update(&mut d, &v, false);
+        println!("{}", ui::snapshot(&d));
+        return Ok(());
+    }
+    run(v)
+}
+
+#[cfg(test)]
+mod tests;

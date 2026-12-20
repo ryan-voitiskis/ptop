@@ -1,0 +1,25 @@
+[package]
+name = "ptop"
+version = "0.1.0"
+description = "A lightweight thermal and system monitor for Apple Silicon Macs"
+license = "MIT"
+repository = "https://github.com/ryan-voitiskis/ptop"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+crossterm = "0.29"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"
+core-foundation = "0.10"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo"] }
+objc2 = "0.6"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

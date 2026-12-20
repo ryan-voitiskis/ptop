@@ -1,0 +1,385 @@
+use super::*;
+use ratatui::{buffer::Buffer, layout::Rect};
+
+fn fixture(pressure: usize) -> Data {
+    let hot = [78, 89, 96, 103, 0][pressure];
+    let mut d = Data {
+        model: "Apple M5".into(),
+        thermal: Thermal {
+            pressure,
+            hot: (hot > 0).then_some(hot),
+            mean: (hot > 0).then_some(hot.saturating_sub(8)),
+            battery: Some(35),
+        },
+        used: 17_300_000_000,
+        total: 24 << 30,
+        swap: 2_300_000_000,
+        cores: vec![83, 92, 58, 53, 74, 88, 24, 45, 15, 9],
+        ..Data::default()
+    };
+    let mut seed = 18u32;
+    for i in 0..240 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let x = i as f64;
+        let noise = ((seed >> 24) as f64 / 255.0) - 0.5;
+        let cpu =
+            (48. + (x * 0.16).sin() * 24. + (x * 0.34).cos() * 11. + noise * 28.).clamp(0., 100.);
+        d.history.push_back(Point {
+            cpu: cpu as u8,
+            gpu: Some((43. + (x * 0.105).cos() * 31. + noise * 20.) as u8),
+            hot: Some((hot as f64 - 7. + (x * 0.09).sin() * 9. + noise * 5.) as u8),
+            mem: (58. + x / 26. + noise * 2.) as u8,
+            down: Some((1_750_000. * (1.1 + (x * 0.23).cos() + noise)) as u64),
+            up: Some((150_000. * (1.2 + (x * 0.39).sin() + noise)) as u64),
+        });
+    }
+    let point = d.history.back_mut().unwrap();
+    point.hot = d.thermal.hot;
+    point.cpu = 54;
+    point.mem = 67;
+    let programs = [
+        "rustc",
+        "WindowServer",
+        "Ghostty",
+        "node",
+        "Firefox",
+        "mds_stores",
+        "swift-frontend",
+        "Code Helper",
+        "coreaudiod",
+        "kernel_task",
+        "cargo",
+        "Finder",
+        "fileproviderd",
+        "Safari",
+        "Dock",
+        "bird",
+        "launchd",
+        "sysmond",
+        "bluetoothd",
+        "notifyd",
+        "powerd",
+        "zsh",
+        "Spotlight",
+        "loginwindow",
+        "Terminal",
+        "screencapture",
+        "logd",
+        "trustd",
+        "iconservicesd",
+        "cloudphotosd",
+        "sharingd",
+        "airportd",
+    ];
+    for (i, name) in programs.iter().enumerate() {
+        d.procs.push(Task {
+            pid: 103 + (i as u32 * 7511) % 61000,
+            name: name.to_string(),
+            cpu: Some(230. / (1. + i as f32 * 1.8)),
+            mem: ((173 + i * 311) % 923 + 8) as u64 * 1048576,
+        });
+    }
+    d
+}
+fn lines(b: &Buffer) -> Vec<String> {
+    b.content
+        .chunks(b.area.width as usize)
+        .map(|row| row.iter().map(|c| c.symbol()).collect())
+        .collect()
+}
+
+#[test]
+fn visible_history_tracks_half_cells_past_capacity_and_after_restart() {
+    let mut d = fixture(0);
+    for cpu in [100, 4, 5, 6, 7] {
+        d.record(Point {
+            cpu,
+            ..Point::default()
+        });
+    }
+    assert_eq!(d.history.len(), 240);
+    assert_eq!(d.visible(2).map(|p| p.cpu).collect::<Vec<_>>(), [7, 6, 5]);
+    assert_eq!(d.visible(0).count(), 0);
+    d.record(Point::default());
+    assert_eq!(
+        d.visible(2).map(|p| p.cpu).collect::<Vec<_>>(),
+        [0, 7, 6, 5]
+    );
+    d.history.clear();
+    d.record(Point::default());
+    assert!(d.half_cell);
+    assert_eq!(d.visible(1).count(), 1);
+}
+
+#[test]
+fn geometry_and_warnings() {
+    for (w, h) in [
+        (76, 22),
+        (80, 24),
+        (100, 30),
+        (112, 36),
+        (137, 52),
+        (162, 60),
+    ] {
+        for design in 0..3 {
+            for (state, word) in ["NORMAL", "WARM", "SERIOUS", "CRITICAL", "UNKNOWN"]
+                .iter()
+                .enumerate()
+            {
+                for hide_tasks in [false, true] {
+                    let mut b = Buffer::empty(Rect::new(0, 0, w, h));
+                    ui::render(
+                        &mut b,
+                        &fixture(state),
+                        &View {
+                            design,
+                            hide_tasks,
+                            ..View::default()
+                        },
+                    );
+                    let rows = lines(&b);
+                    let pos = |key: &str| rows.iter().position(|l| l.contains(key));
+                    assert!(pos("temps") < pos(" mem "));
+                    assert_eq!(pos(" mem "), pos(" net "));
+                    assert_eq!(pos("proc ").is_none(), hide_tasks);
+                    assert!(!rows.join("").contains("disks"));
+                    assert!(pos(&format!("● {word}")).is_some());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn high_hotspot_stays_neutral_as_pressure_changes() {
+    let mut d = fixture(0);
+    d.thermal.hot = Some(100);
+    d.history.back_mut().unwrap().hot = d.thermal.hot;
+    for (pressure, label) in [(0, "NORMAL"), (3, "CRITICAL")] {
+        d.thermal.pressure = pressure;
+        let text = ui::snapshot(&d);
+        assert!(text.contains("Hotspot 100°C"));
+        assert!(text.contains(&format!("macOS thermal pressure {label}")));
+        assert!(!text.contains("throttl"));
+        for design in 0..3 {
+            let view = View {
+                design,
+                ..View::default()
+            };
+            for (w, h) in [(26, 8), (32, 8), (36, 16), (76, 22), (137, 52)] {
+                let mut b = Buffer::empty(Rect::new(0, 0, w, h));
+                ui::render(&mut b, &d, &view);
+                let rows = lines(&b);
+                let cells = |needle: &str| {
+                    rows.iter()
+                        .zip(b.content.chunks(w as usize))
+                        .find_map(|(line, cells)| {
+                            let (before, _) = line.split_once(needle)?;
+                            let start = before.chars().count();
+                            Some(&cells[start..start + needle.chars().count()])
+                        })
+                        .unwrap_or_else(|| panic!("Missing {needle} at {w}×{h}, design {design}"))
+                };
+                let hot = if w == 137 && design != 2 {
+                    "▄█  █▀█ █▀█ °C"
+                } else {
+                    "100°C"
+                };
+                let ink = ratatui::style::Color::Rgb(241, 247, 244);
+                assert!(cells(hot).iter().all(|c| c.symbol() == " " || c.fg == ink));
+                assert!(cells(&format!("● {label}")).iter().all(|c| c.fg != ink));
+                assert!(rows.iter().any(|r| r.to_lowercase().contains("pressure")));
+            }
+        }
+    }
+}
+
+#[test]
+fn no_false_zero() {
+    let mut d = fixture(4);
+    d.history.back_mut().unwrap().gpu = None;
+    let text = ui::snapshot(&d);
+    assert!(text.contains("Hotspot —") && text.contains("UNKNOWN") && text.contains("GPU —"));
+}
+#[test]
+fn sorting() {
+    let mut d = fixture(1);
+    d.sort(true);
+    assert!(d.procs.windows(2).all(|p| p[0].mem >= p[1].mem));
+    d.sort(false);
+    assert!(d.procs.windows(2).all(|p| p[0].cpu >= p[1].cpu));
+}
+
+#[test]
+fn sort_header_tracks_the_active_column() {
+    use ratatui::style::Modifier;
+
+    for design in 0..3 {
+        let mut d = fixture(1);
+        let mut v = View {
+            design,
+            ..View::default()
+        };
+        let area = Rect::new(0, 0, 76, 22);
+        for (expected, active, inactive) in [
+            ("    MEM    ↓ CPU%", "CPU%", "MEM"),
+            ("  ↓ MEM      CPU%", "MEM", "CPU%"),
+        ] {
+            let mut b = Buffer::empty(area);
+            ui::render(&mut b, &d, &v);
+            let rows = lines(&b);
+            let y = rows.iter().position(|r| r.contains("PROGRAM")).unwrap();
+            let header = &rows[y];
+            assert!(header.contains(expected), "{header}");
+            let cell = |label: &str| {
+                let (prefix, _) = header.rsplit_once(label).unwrap();
+                &b[(prefix.chars().count() as u16, y as u16)]
+            };
+            assert!(cell(active).modifier.contains(Modifier::BOLD));
+            assert!(!cell(inactive).modifier.contains(Modifier::BOLD));
+            assert_ne!(cell(active).fg, cell(inactive).fg);
+            assert_eq!(cell(active).fg, cell("↓").fg);
+            let key = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
+            v.key(key, &mut d, ui::task_rows(area, &v));
+        }
+    }
+}
+
+#[test]
+fn compact_splits_keep_readings_and_hide_processes() {
+    for (w, h) in [
+        (1, 1),
+        (32, 8),
+        (36, 16),
+        (42, 18),
+        (55, 33),
+        (75, 22),
+        (80, 21),
+        (76, 22),
+        (98, 28),
+        (120, 40),
+        (240, 80),
+    ] {
+        for design in 0..3 {
+            let v = View {
+                design,
+                ..View::default()
+            };
+            let mut b = Buffer::empty(Rect::new(0, 0, w, h));
+            ui::render(&mut b, &fixture(3), &v);
+            let text = lines(&b).join(" ");
+            if w >= 32 && h >= 8 {
+                assert!(text.contains("CRITICAL") && text.contains("GPU"));
+            }
+            if w >= 36 && h >= 16 {
+                assert!(
+                    text.contains(" mem ") && text.contains(" net ") && text.contains("q quit")
+                );
+            }
+            assert_eq!(text.contains(" proc "), ui::shows_tasks(b.area, &v));
+            ui::render(
+                &mut b,
+                &fixture(1),
+                &View {
+                    design,
+                    help: true,
+                    ..View::default()
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn keyboard_filter_scroll_and_pause() {
+    use KeyCode::*;
+    let mut d = fixture(0);
+    let mut v = View::default();
+    let send =
+        |key, v: &mut View, d: &mut Data| v.key(KeyEvent::new(key, KeyModifiers::NONE), d, 8);
+    for key in [End, Up, Home, PageDown] {
+        assert!(!send(key, &mut v, &mut d));
+    }
+    assert_eq!(v.scroll, 8);
+    for c in "/GHOST".chars() {
+        assert!(!send(Char(c), &mut v, &mut d));
+    }
+    assert_eq!(v.scroll, 0);
+    assert_eq!(d.procs.iter().filter(|t| v.matches(t)).count(), 1);
+    send(Enter, &mut v, &mut d);
+    assert!(!v.editing && !v.filter.is_empty());
+    assert!(!send(Esc, &mut v, &mut d));
+    assert!(v.filter.is_empty());
+    for c in "/103".chars() {
+        send(Char(c), &mut v, &mut d);
+    }
+    assert!(v.matches(&d.procs[0]));
+    for key in [Esc, Char(' '), Char('e'), Char('?')] {
+        send(key, &mut v, &mut d);
+    }
+    assert!(v.paused && v.help && v.eco);
+    assert_eq!(v.interval().as_secs(), 2);
+    assert!(!send(Esc, &mut v, &mut d));
+    assert!(!v.help);
+    assert!(send(Char('q'), &mut v, &mut d));
+}
+
+#[test]
+fn short_windows_show_every_core() {
+    for design in [0, 1] {
+        for count in [10, 14, 16, 24, 32] {
+            let mut d = fixture(0);
+            d.cores = vec![100; count];
+            let mut b = Buffer::empty(Rect::new(0, 0, 76, 22));
+            ui::render(
+                &mut b,
+                &d,
+                &View {
+                    design,
+                    ..View::default()
+                },
+            );
+            let text = lines(&b).join("\n");
+            assert_eq!(text.matches("100%").count(), count, "{text}");
+            assert!(text.contains(&format!("C{}", count - 1)));
+            assert!(!text.contains("%C"));
+        }
+    }
+}
+
+#[test]
+fn unavailable_process_data_and_network_rates_are_not_zeroes() {
+    let mut d = fixture(0);
+    d.procs.truncate(2);
+    d.procs[0].cpu = None;
+    d.procs[0].mem = 0;
+    d.procs[1].cpu = Some(0.);
+    d.sort(false);
+    assert_eq!(d.procs[0].cpu, Some(0.));
+    let point = d.history.back_mut().unwrap();
+    point.down = None;
+    point.up = Some(0);
+    let mut b = Buffer::empty(Rect::new(0, 0, 76, 22));
+    ui::render(&mut b, &d, &View::default());
+    let rows = lines(&b);
+    let rustc = rows.iter().find(|s| s.contains("rustc")).unwrap();
+    assert!(rustc.contains("—         —"));
+    assert!(rows.iter().any(|s| s.contains("↓ —")));
+    assert!(rows.iter().any(|s| s.contains("↑ 0 B/s")));
+}
+
+#[test]
+fn scrolling_and_filtering_survive_a_resize() {
+    let mut d = fixture(1);
+    let mut v = View::default();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    v.key(key(KeyCode::End), &mut d, 8);
+    v.key(key(KeyCode::Up), &mut d, 12);
+    assert_eq!(v.scroll, d.procs.len() - 13);
+    d.procs[0].name = "Éditeur".into();
+    for ch in "/ÉDI".chars() {
+        v.key(key(KeyCode::Char(ch)), &mut d, 12);
+    }
+    assert_eq!(v.task_count(&d), 1);
+    assert!(v.matches(&d.procs[0]));
+}
