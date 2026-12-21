@@ -15,8 +15,6 @@ ptop
 
 Press `t` to switch views, `s` to change sort order and `?` for shortcuts.
 
-The new temperature bands, fan speed and GPU clock are in development. Run `cargo run --release --locked` from this checkout to try them.
-
 The [Homebrew tap](https://github.com/ryan-voitiskis/homebrew-ptop) installs the prebuilt arm64 binary. [GitHub Releases](https://github.com/ryan-voitiskis/ptop/releases) also has the archive and SHA-256 checksum. If you already use [Python ptop](https://github.com/darxtrix/ptop), check `command -v ptop` for a name conflict.
 
 <details>
@@ -25,7 +23,7 @@ The [Homebrew tap](https://github.com/ryan-voitiskis/homebrew-ptop) installs the
 Use Rust 1.88 or newer and the macOS command line tools on an Apple Silicon Mac.
 
 ```sh
-cargo install --git https://github.com/ryan-voitiskis/ptop --tag v0.1.0 --locked
+cargo install --git https://github.com/ryan-voitiskis/ptop --tag v0.2.0 --locked
 ```
 
 </details>
