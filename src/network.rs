@@ -1,6 +1,6 @@
 //! Read 64-bit byte counters in bulk without enumerating addresses or querying each interface.
 use libc::ifmibdata;
-use std::{mem, ptr};
+use std::{io, mem, ptr};
 
 pub struct Network {
     previous: Vec<ifmibdata>,
@@ -60,39 +60,45 @@ fn read_counters(out: &mut Vec<ifmibdata>) {
         0,
         IFDATA_GENERAL,
     ];
-    let mut bytes = 0;
+    // Reuse the full buffer on normal ticks. Ask the kernel for the size only
+    // on startup or when new interfaces no longer fit. Never use partial data.
+    let mut query = |data, bytes: &mut usize| {
+        // SAFETY: data is null for sizing, otherwise points to an initialized
+        // buffer of exactly *bytes. sysctl only writes during this call.
+        unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                data,
+                bytes,
+                ptr::null_mut(),
+                0,
+            )
+        }
+    };
+    let mut count = out.capacity();
     out.clear();
-    // SAFETY: Query the required byte size, then supply that much initialized storage.
-    // ifmibdata contains only integer fields. A hot-plug race can fail the second call.
-    unsafe {
-        let n = mib.len() as u32;
-        if libc::sysctl(
-            mib.as_mut_ptr(),
-            n,
-            ptr::null_mut(),
-            &mut bytes,
-            ptr::null_mut(),
-            0,
-        ) != 0
-            || bytes == 0
-        {
+    for attempt in 0..2 {
+        if count == 0 {
+            let mut bytes = 0;
+            if query(ptr::null_mut(), &mut bytes) != 0 || bytes == 0 {
+                return;
+            }
+            count = bytes.div_ceil(size_of::<ifmibdata>());
+        }
+        // SAFETY: ifmibdata contains only integer fields.
+        out.resize(count, unsafe { mem::zeroed() });
+        let mut bytes = mem::size_of_val(out.as_slice());
+        if query(out.as_mut_ptr().cast(), &mut bytes) == 0 {
+            out.truncate(bytes / size_of::<ifmibdata>());
+            break;
+        }
+        out.clear();
+        if attempt == 1 || io::Error::last_os_error().raw_os_error() != Some(libc::ENOMEM) {
             return;
         }
-        out.resize(bytes.div_ceil(size_of::<ifmibdata>()), mem::zeroed());
-        if libc::sysctl(
-            mib.as_mut_ptr(),
-            n,
-            out.as_mut_ptr().cast(),
-            &mut bytes,
-            ptr::null_mut(),
-            0,
-        ) != 0
-        {
-            out.clear();
-            return;
-        }
+        count = 0;
     }
-    out.truncate(bytes / size_of::<ifmibdata>());
     out.retain(|i| i.ifmd_name.starts_with(&[b'e' as i8, b'n' as i8]));
 }
 

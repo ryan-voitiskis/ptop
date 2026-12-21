@@ -81,8 +81,20 @@ fn rate(n: Option<u64>) -> String {
     }
 }
 fn row(b: &mut Buffer, r: Rect, y: u16, txt: impl AsRef<str>, color: Color) {
-    if y < r.height {
-        b.set_stringn(r.x, r.y + y, txt, r.width as usize, color);
+    if y >= r.height || r.width == 0 {
+        return;
+    }
+    let text = txt.as_ref();
+    let width = usize::from(r.width);
+    // Most values and process names are one byte per cell. Keep Ratatui's
+    // grapheme segmentation and width handling for all other strings.
+    if text.bytes().all(|c| matches!(c, b' '..=b'~')) {
+        let index = b.index_of(r.x, r.y + y);
+        for (cell, c) in b.content[index..index + width].iter_mut().zip(text.bytes()) {
+            cell.set_char(char::from(c)).set_fg(color);
+        }
+    } else {
+        b.set_stringn(r.x, r.y + y, text, width, color);
     }
 }
 fn panel(b: &mut Buffer, r: Rect, title: &str, color: Color, mode: usize) -> Rect {
@@ -143,56 +155,77 @@ fn graph(
         for y in r.y..r.bottom() {
             // Leave Scope's pre-drawn horizontal grid lines alone.
             if b[(left, y)].symbol() == " " {
-                b.set_style(Rect::new(left, y, used, 1), color);
+                let index = b.index_of(left, y);
+                for cell in &mut b.content[index..index + usize::from(used)] {
+                    cell.set_fg(color);
+                }
             }
         }
     }
-    let dots = [[1, 2, 4, 64], [8, 16, 32, 128]];
+    let lower = if mode == 0 && r.height >= 4 {
+        match color {
+            LILAC => BLUE,
+            BLUE | ROSE => LILAC,
+            _ => color,
+        }
+    } else {
+        color
+    };
+
+    // Heights are in dots, measured from the bottom of the chart.
     let mut previous = None;
-    for (i, point) in d.visible(r.width).enumerate() {
-        let col = i + usize::from(d.half_cell);
-        let x = r.right() - 1 - (col / 2) as u16;
-        let Some(value) = val(point) else {
+    let mut values = d.visible(r.width);
+    let mut next_span = || {
+        let Some(v) = values.next().and_then(&val) else {
             previous = None;
-            continue;
+            return 0..0;
         };
-        let high =
-            (value.min(max) as f64 / max.max(1) as f64 * (4 * r.height - 1) as f64).round() as u16;
+        let top =
+            (v.min(max) as f64 / max.max(1) as f64 * (4 * r.height - 1) as f64).round() as u16;
         let start = if mode == 0 {
             0
         } else {
-            previous.unwrap_or(high)
+            previous.unwrap_or(top)
         };
-        previous = Some(high);
-        // Paint each half-cell once, using the colour of its last dot.
-        let end = start.max(high);
-        let mut bits = 0;
-        for h in start.min(high)..=end {
-            bits |= dots[1 - col % 2][3 - (h % 4) as usize];
-            if h % 4 != 3 && h != end {
-                continue;
-            }
-            let y = r.bottom() - 1 - h / 4;
-            let cell = &mut b[(x, y)];
-            let old = cell.symbol().chars().next().unwrap_or(' ') as u32;
-            let mask = if (0x2800..0x2900).contains(&old) {
-                old - 0x2800
-            } else {
-                0
-            };
-            let c = if mode == 0 && r.height >= 4 && h < r.height * 2 {
-                match color {
-                    LILAC => BLUE,
-                    BLUE => LILAC,
-                    ROSE => LILAC,
-                    _ => color,
-                }
+        previous = Some(top);
+        start.min(top)..start.max(top) + 1
+    };
+    // Prefix masks for the lowest 0..4 dots in each half of a Braille cell.
+    const LEFT: [u32; 5] = [0, 64, 68, 70, 71];
+    const RIGHT: [u32; 5] = [0, 128, 160, 176, 184];
+    for col in 0..used {
+        let right = if col == 0 && d.half_cell {
+            0..0
+        } else {
+            next_span()
+        };
+        let left = next_span();
+        let bottom = if left.is_empty() {
+            right.start
+        } else if right.is_empty() {
+            left.start
+        } else {
+            left.start.min(right.start)
+        };
+        let x = r.right() - 1 - col;
+        // Compose both halves at once, leaving grid lines and gaps intact.
+        for line in bottom / 4..left.end.max(right.end).div_ceil(4) {
+            let base = line * 4;
+            let n = |h: u16| usize::from(h.saturating_sub(base).min(4));
+            let bits = LEFT[n(left.end)]
+                ^ LEFT[n(left.start)]
+                ^ RIGHT[n(right.end)]
+                ^ RIGHT[n(right.start)];
+            // In filled charts the left sample sets the colour when present.
+            let top = if left.end > base { left.end } else { right.end };
+            let fg = if top.min(base + 4) <= r.height * 2 {
+                lower
             } else {
                 color
             };
-            cell.set_char(char::from_u32(0x2800 + (mask | bits)).unwrap())
-                .set_fg(c);
-            bits = 0;
+            b[(x, r.bottom() - 1 - line)]
+                .set_char(char::from_u32(0x2800 + bits).unwrap())
+                .set_fg(fg);
         }
     }
 }
@@ -855,8 +888,19 @@ pub(super) fn snapshot(d: &Data) -> String {
 }
 
 #[cfg(test)]
-mod graph_tests {
+mod render_tests {
     use super::*;
+
+    #[test]
+    fn row_matches_ratatui_clipping_and_styles() {
+        for text in ["long name", "7.8M", "e\u{301}猫", "a\tb", "x\u{7f}y"] {
+            let mut b = Buffer::empty(Rect::new(0, 0, 8, 2));
+            let mut expected = b.clone();
+            row(&mut b, Rect::new(2, 0, 4, 2), 1, text, BLUE);
+            expected.set_stringn(2, 1, text, 4, BLUE);
+            assert_eq!(b, expected);
+        }
+    }
 
     #[test]
     fn new_readings_fill_the_last_cell_before_scrolling() {

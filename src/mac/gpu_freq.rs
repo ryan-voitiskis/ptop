@@ -1,5 +1,5 @@
 //! GPU performance-state residency, sampled once per monitor interval.
-use super::{IOObjectRelease, IORegistryEntryCreateCFProperty, owned};
+use super::{IOObjectRelease, IORegistryEntryCreateCFProperty, IOServiceMatching, owned};
 use core_foundation::{
     array::CFArray,
     base::{CFType, CFTypeRef, TCFType},
@@ -16,13 +16,7 @@ unsafe extern "C" {
 
 #[link(name = "IOReport")]
 unsafe extern "C" {
-    fn IOReportCopyChannelsInGroup(
-        group: CFStringRef,
-        subgroup: CFStringRef,
-        a: u64,
-        b: u64,
-        c: u64,
-    ) -> CFTypeRef;
+    fn IOReportCopyChannelsWithID(matching: CFTypeRef, id: u64, options: CFTypeRef) -> CFTypeRef;
     fn IOReportCreateSubscription(
         allocator: CFTypeRef,
         requested: CFTypeRef,
@@ -91,12 +85,13 @@ impl GpuFreq {
             ));
             IOObjectRelease(gpu);
             let hz = frequencies(&table?.downcast_into::<CFData>()?)?;
-            let requested = owned(IOReportCopyChannelsInGroup(
-                CFString::new("GPU Stats").as_concrete_TypeRef(),
-                CFString::new("GPU Performance States").as_concrete_TypeRef(),
-                0,
-                0,
-                0,
+            // A group query enumerates every reporter. Ask only the GPU driver
+            // for GPUPH. The matching dictionary remains caller-owned.
+            let accelerator = owned(IOServiceMatching(c"IOAccelerator".as_ptr()).cast())?;
+            let requested = owned(IOReportCopyChannelsWithID(
+                accelerator.as_CFTypeRef(),
+                u64::from_be_bytes(*b"\0\0\0GPUPH"),
+                null(),
             ))?;
             let mut list = null();
             let sub = owned(IOReportCreateSubscription(

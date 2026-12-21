@@ -1,5 +1,6 @@
 mod mac;
 mod network;
+mod output;
 mod processes;
 mod ui;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -75,15 +76,23 @@ impl Monitor {
         sys.refresh_cpu_usage();
         Self {
             sys,
-            sensors: mac::Sensors::new(),
-            net: network::Network::new(),
             last: Instant::now(),
+            net: network::Network::new(),
+            sensors: mac::Sensors::new(),
             processes: None,
             ticks_to_scan: 0,
             ticks_to_clock: 0,
         }
     }
     fn update(&mut self, d: &mut Data, v: &View, show_tasks: bool) {
+        // Sensor discovery and the first thermal read fit inside the CPU
+        // baseline interval. Wait only for what is left of that interval.
+        d.thermal = self.sensors.thermal();
+        if d.model.is_empty() {
+            std::thread::sleep(
+                sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.saturating_sub(self.last.elapsed()),
+            );
+        }
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         let dt = self.last.elapsed().as_secs_f64().max(0.001);
@@ -92,7 +101,6 @@ impl Monitor {
         d.total = self.sys.total_memory();
         d.used = self.sys.used_memory();
         d.swap = self.sys.used_swap();
-        d.thermal = self.sensors.thermal();
         // IOReport is relatively expensive. Integrate the active clock over four
         // ticks, keeping the much cheaper temperature and utilisation probes live.
         if self.ticks_to_clock == 0 {
@@ -279,10 +287,9 @@ fn run(mut v: View) -> io::Result<()> {
     crossterm::execute!(io::stdout(), EnterAlternateScreen)?;
     // Ratatui flushes after every frame. Batch the small ANSI writes until then.
     let writer = io::BufWriter::with_capacity(32 * 1024, io::stdout());
-    let mut terminal = Terminal::new(CrosstermBackend::new(writer))?;
+    let mut terminal = Terminal::new(output::Grouped(CrosstermBackend::new(writer)))?;
     let mut monitor = Monitor::new();
     let mut d = Data::default();
-    std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     monitor.update(&mut d, &v, ui::shows_tasks(terminal.get_frame().area(), &v));
     let mut next = Instant::now() + v.interval();
     let mut history_interval = v.interval();
@@ -379,7 +386,6 @@ fn main() -> io::Result<()> {
     if once || matches!(crossterm::terminal::size(), Ok((0, _) | (_, 0))) {
         let mut m = Monitor::new();
         let mut d = Data::default();
-        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
         m.update(&mut d, &v, false);
         println!("{}", ui::snapshot(&d));
         return Ok(());

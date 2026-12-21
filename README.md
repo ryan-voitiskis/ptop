@@ -94,22 +94,24 @@ These bands are a visual guide chosen for ptop. They cannot establish Apple’s 
 
 Temperature sensors, AppleSMC fan readings, the IOAccelerator load counter and IOReport GPU states use private macOS interfaces. Availability varies by hardware and OS version. Missing readings show a dash or Unavailable. Optional fan and frequency labels disappear when unsupported or when no valid sample is available.
 
-ptop uses native macOS process and network counters. It skips process arguments, environment variables and disk scans. [Ratatui](https://ratatui.rs/concepts/rendering/under-the-hood/) sends changed terminal cells. Pausing waits for input.
+ptop uses native macOS process and network counters. It skips process arguments, environment variables and disk scans. [Ratatui](https://ratatui.rs/concepts/rendering/under-the-hood/) identifies changed cells. For small updates, ptop groups single-column cells by colour to reduce terminal traffic. Large updates and changes with wide characters keep their original draw order. Pausing waits for input.
 
 The layout takes inspiration from [btop](https://github.com/aristocratos/btop). This Rust implementation runs independently and leaves btop’s configuration alone.
 
 ## Performance
 
-One paired 90-second run of Dracula on macOS 27.3. Each cell compares v0.1.0 → v0.2.0-dev with fan and GPU clock sampling. CPU is a percentage of one core.
+A two-minute comparison of Dracula on macOS 27.3, before and after optimising the v0.2.0 preview. Both builds showed fan speed and GPU frequency at the same refresh intervals. CPU is a percentage of one core.
 
 | Host | Mode | CPU | Resident memory | Terminal output |
 | --- | --- | ---: | ---: | ---: |
-| M5 · local | Default | 0.156% → 0.178% | 5.28 → 6.25 MiB | 3.56 → 3.63 KiB/s |
-| M5 · local | `--eco` | 0.078% → 0.089% | 5.25 → 6.28 MiB | 1.66 → 1.67 KiB/s |
-| M6 mini · SSH | Default | 0.389% → 0.433% | 5.98 → 7.98 MiB | 2.53 → 2.61 KiB/s |
-| M6 mini · SSH | `--eco` | 0.189% → 0.211% | 6.06 → 8.05 MiB | 1.12 → 1.16 KiB/s |
+| M5 · local | Default | 0.177% → 0.151% | 6.42 → 5.69 MiB | 3.72 → 2.12 KiB/s |
+| M5 · local | `--eco` | 0.080% → 0.075% | 6.45 → 5.75 MiB | 1.67 → 0.94 KiB/s |
+| M6 mini · SSH | Default | 0.410% → 0.368% | 7.97 → 6.38 MiB | 2.50 → 1.41 KiB/s |
+| M6 mini · SSH | `--eco` | 0.195% → 0.194% | 7.97 → 6.41 MiB | 1.17 → 0.67 KiB/s |
 
-Four sessions ran together on each Mac in 137 × 52 pseudo-terminals after a six-second warm-up. CPU measures process time over the interval. Resident memory is an end-of-run sample. Output counts bytes before terminal rendering and excludes SSH protocol overhead. Workload and graph activity affect the results.
+Four sessions ran together on each Mac in 137 × 52 pseudo-terminals with a six-second warm-up. CPU measures ptop process time. Resident memory is an end-of-run sample. Output counts bytes before terminal rendering and excludes SSH protocol overhead. Workload and graph activity affect the results.
+
+In a separate test with 16 alternating runs per build on each host, median `ptop --once` time dropped from 271 to 213 ms on the M5 and from 297 to 221 ms on the mini. These timings include the 200 ms CPU sampling interval and exclude SSH connection setup.
 
 ## Development
 
