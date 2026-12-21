@@ -1,5 +1,8 @@
 //! Apple Silicon. IOKit Copy/Create objects each own one reference.
 //! All opaque references stay on the sampling thread.
+mod fans;
+mod gpu_freq;
+
 use crate::Thermal;
 use core_foundation::{
     array::{CFArray, CFArrayRef},
@@ -54,6 +57,8 @@ pub struct Sensors {
     client: Option<CFType>,
     next_scan: Instant,
     gpu: u32,
+    clock: Option<gpu_freq::GpuFreq>,
+    fans: Option<fans::Fans>,
     stats_key: CFString,
     utilization_key: CFString,
 }
@@ -73,6 +78,8 @@ impl Sensors {
                 client: None,
                 next_scan: Instant::now(),
                 gpu,
+                clock: gpu_freq::GpuFreq::new(),
+                fans: fans::Fans::new(),
                 stats_key: CFString::new("PerformanceStatistics"),
                 utilization_key: CFString::new("Device Utilization %"),
             }
@@ -97,6 +104,16 @@ impl Sensors {
                 .downcast_into::<CFNumber>()?
                 .to_i32()?;
             (0..=100).contains(&n).then_some(n as u8)
+        }
+    }
+
+    pub fn gpu_mhz(&mut self) -> Option<u32> {
+        self.clock.as_mut()?.sample()
+    }
+
+    pub fn reset_gpu_interval(&mut self) {
+        if let Some(clock) = &mut self.clock {
+            clock.reset();
         }
     }
 
@@ -162,6 +179,7 @@ impl Sensors {
             objc2::rc::autoreleasepool(|_| NSProcessInfo::processInfo().thermalState().0);
         let mut t = Thermal {
             pressure: usize::try_from(pressure).unwrap_or(4).min(4),
+            fan_rpm: self.fans.as_ref().and_then(fans::Fans::sample),
             ..Thermal::default()
         };
         let mut sum = 0.;

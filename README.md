@@ -1,10 +1,10 @@
 # ptop
 
-A lightweight terminal monitor for Apple Silicon Macs. See the hottest chip sensor alongside macOS thermal pressure, then sort by CPU or memory to find the busiest processes. Runs locally and over SSH without a daemon or elevated privileges.
+A lightweight terminal monitor for Apple Silicon Macs. Check chip temperature, fan speed and GPU activity alongside macOS thermal pressure. Sort by CPU or memory to find the busiest processes. Runs locally and over SSH without a daemon or elevated privileges.
 
-![Dracula showing the chip hotspot, thermal pressure, processor charts, memory, network and processes sorted by CPU](docs/dracula.png)
+![Dracula showing a 96°C hot chip, nominal macOS pressure, fan RPM and average GPU frequency](docs/dracula.png)
 
-*Dracula is the default. All three screenshots use synthetic data in Ghostty.*
+*Dracula is the default. The screenshots use synthetic data in Ghostty. A 96°C hotspot can coexist with nominal macOS pressure.*
 
 ## Install
 
@@ -14,6 +14,8 @@ ptop
 ```
 
 Press `t` to switch views, `s` to change sort order and `?` for shortcuts.
+
+The new temperature bands, fan speed and GPU clock are in development. Run `cargo run --release --locked` from this checkout to try them.
 
 The [Homebrew tap](https://github.com/ryan-voitiskis/homebrew-ptop) installs the prebuilt arm64 binary. [GitHub Releases](https://github.com/ryan-voitiskis/ptop/releases) also has the archive and SHA-256 checksum. If you already use [Python ptop](https://github.com/darxtrix/ptop), check `command -v ptop` for a name conflict.
 
@@ -70,13 +72,27 @@ At 36 × 16 and above, narrower splits keep the two processor meters, temperatur
 
 ## Reading the numbers
 
-- **Temperature** shows the hottest recognised chip sensor. Avg covers the current chip sensors and Peak covers the recent hotspot history in view. Sensor values refresh every tick. ptop rediscovers sensors once a minute, sooner if chip readings disappear.
-- **Thermal pressure** comes from [macOS](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum). The coloured label tracks the system’s assessment from Normal through Warm, Serious and Critical. The hotspot reading stays neutral because temperature alone cannot confirm throttling. ptop does not measure clock-speed reductions.
+The hotspot and macOS pressure have independent indicators. Press `?` for the temperature scale.
+
+| Chip hotspot | ptop label |
+| --- | --- |
+| Below 70°C | Cool |
+| 70–89°C | Warm |
+| 90–99°C | Hot |
+| 100°C and above | Very hot |
+
+These bands are a visual guide chosen for ptop. They cannot establish Apple’s hardware limits or confirm throttling.
+
+- **Hotspot** is the hottest recognised chip sensor. Avg covers the current chip sensors and Peak covers the hotspot history in view. Readings refresh every tick. ptop rediscovers sensors once a minute, sooner if chip readings disappear.
+- **Pressure** is the [macOS assessment](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum). Nominal, Fair, Serious and Critical are Apple’s four states. Unknown means the state is unavailable.
+- **Fan** shows the fastest measured fan in RPM, including zero for a stopped fan. ptop only reads the tachometers. It never changes fan settings.
+- **GPU MHz** estimates the average frequency while the GPU was active. ptop weights each frequency by time spent at that frequency and excludes idle time. After the initial sample, it refreshes every four seconds, or eight in eco mode. GPU utilisation still updates every tick. A snapshot uses its short startup interval.
+
 - **Processes** refresh every four seconds by default. CPU is measured between samples and can exceed 100% across cores. A dash indicates a missing baseline or a counter macOS restricts. The MEM column shows resident memory.
 - **Network** combines byte rates for interfaces named `en*`. New interfaces need two samples. Loopback and tunnels are excluded.
 - **History** holds up to 240 samples. Each reading appears immediately. A Braille cell fills left to right before the history shifts, so alternate ticks can update just the newest column. A long pause or a change in sampling interval starts a new graph.
 
-The private IOKit temperature interfaces and IOAccelerator GPU counter can change with macOS. Missing readings show a dash or Unavailable.
+Temperature sensors, AppleSMC fan readings, the IOAccelerator load counter and IOReport GPU states use private macOS interfaces. Availability varies by hardware and OS version. Missing readings show a dash or Unavailable. Optional fan and frequency labels disappear when unsupported or when no valid sample is available.
 
 ptop uses native macOS process and network counters. It skips process arguments, environment variables and disk scans. [Ratatui](https://ratatui.rs/concepts/rendering/under-the-hood/) sends changed terminal cells. Pausing waits for input.
 
@@ -84,18 +100,14 @@ The layout takes inspiration from [btop](https://github.com/aristocratos/btop). 
 
 ## Performance
 
-One 90-second run of v0.1.0 on two Macs running macOS 27.3. CPU is a percentage of one core.
+One paired 90-second run of Dracula on macOS 27.3. Each cell compares v0.1.0 → v0.2.0-dev with fan and GPU clock sampling. CPU is a percentage of one core.
 
-| Host | View | CPU | Resident memory | Terminal output |
+| Host | Mode | CPU | Resident memory | Terminal output |
 | --- | --- | ---: | ---: | ---: |
-| M5 · local | Dracula | 0.189% | 6.44 MiB | 3.51 KiB/s |
-| M5 · local | Dracula · `--eco` | 0.089% | 6.47 MiB | 1.54 KiB/s |
-| M5 · local | Quiet | 0.167% | 6.36 MiB | 3.07 KiB/s |
-| M5 · local | Scope | 0.200% | 6.47 MiB | 2.09 KiB/s |
-| M6 mini · SSH | Dracula | 0.367% | 6.08 MiB | 2.31 KiB/s |
-| M6 mini · SSH | Dracula · `--eco` | 0.189% | 6.02 MiB | 1.13 KiB/s |
-| M6 mini · SSH | Quiet | 0.344% | 6.03 MiB | 2.56 KiB/s |
-| M6 mini · SSH | Scope | 0.356% | 6.05 MiB | 1.66 KiB/s |
+| M5 · local | Default | 0.156% → 0.178% | 5.28 → 6.25 MiB | 3.56 → 3.63 KiB/s |
+| M5 · local | `--eco` | 0.078% → 0.089% | 5.25 → 6.28 MiB | 1.66 → 1.67 KiB/s |
+| M6 mini · SSH | Default | 0.389% → 0.433% | 5.98 → 7.98 MiB | 2.53 → 2.61 KiB/s |
+| M6 mini · SSH | `--eco` | 0.189% → 0.211% | 6.06 → 8.05 MiB | 1.12 → 1.16 KiB/s |
 
 Four sessions ran together on each Mac in 137 × 52 pseudo-terminals after a six-second warm-up. CPU measures process time over the interval. Resident memory is an end-of-run sample. Output counts bytes before terminal rendering and excludes SSH protocol overhead. Workload and graph activity affect the results.
 

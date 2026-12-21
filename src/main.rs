@@ -18,6 +18,7 @@ struct Thermal {
     mean: Option<u8>,
     battery: Option<u8>,
     pressure: usize,
+    fan_rpm: Option<u32>,
 }
 #[derive(Default, Clone, Copy)]
 struct Point {
@@ -41,6 +42,7 @@ struct Data {
     half_cell: bool,
     cores: Vec<u8>,
     thermal: Thermal,
+    gpu_mhz: Option<u32>,
     used: u64,
     total: u64,
     swap: u64,
@@ -65,6 +67,7 @@ struct Monitor {
     last: Instant,
     processes: Option<processes::Processes>,
     ticks_to_scan: u8,
+    ticks_to_clock: u8,
 }
 impl Monitor {
     fn new() -> Self {
@@ -77,6 +80,7 @@ impl Monitor {
             last: Instant::now(),
             processes: None,
             ticks_to_scan: 0,
+            ticks_to_clock: 0,
         }
     }
     fn update(&mut self, d: &mut Data, v: &View, show_tasks: bool) {
@@ -89,6 +93,19 @@ impl Monitor {
         d.used = self.sys.used_memory();
         d.swap = self.sys.used_swap();
         d.thermal = self.sensors.thermal();
+        // IOReport is relatively expensive. Integrate the active clock over four
+        // ticks, keeping the much cheaper temperature and utilisation probes live.
+        if self.ticks_to_clock == 0 {
+            d.gpu_mhz = self.sensors.gpu_mhz();
+            // After a pause the first read only establishes a baseline.
+            self.ticks_to_clock = if d.history.is_empty() && d.gpu_mhz.is_none() {
+                0
+            } else {
+                3
+            };
+        } else {
+            self.ticks_to_clock -= 1;
+        }
         d.cores.clear();
         d.cores
             .extend(self.sys.cpus().iter().map(|c| c.cpu_usage().round() as u8));
@@ -277,6 +294,8 @@ fn run(mut v: View) -> io::Result<()> {
                 monitor.processes = None;
             }
             if history_interval != v.interval() || gap {
+                monitor.sensors.reset_gpu_interval();
+                monitor.ticks_to_clock = 0;
                 d.history.clear();
                 history_interval = v.interval();
             }

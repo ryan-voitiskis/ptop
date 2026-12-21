@@ -1,4 +1,4 @@
-use super::{Data, Point, View};
+use super::{Data, Point, Thermal, View};
 use ratatui::{
     buffer::Buffer,
     layout::{Margin, Rect},
@@ -17,13 +17,25 @@ const ROSE: Color = Color::Rgb(255, 121, 198);
 const RED: Color = Color::Rgb(255, 98, 105);
 const GOLD: Color = Color::Rgb(255, 195, 102);
 const MINT: Color = Color::Rgb(104, 232, 193);
-const LEVELS: [(&str, &str, Color); 5] = [
-    ("NORMAL", "No thermal warning", GREEN),
-    ("WARM", "Watch sustained load", Color::Rgb(245, 230, 116)),
-    ("SERIOUS", "Reduce heavy workloads", GOLD),
-    ("CRITICAL", "Pause heavy workloads now", RED),
+const YELLOW: Color = Color::Rgb(245, 230, 116);
+const PRESSURE: [(&str, &str, Color); 5] = [
+    ("NOMINAL", "No thermal warning", GREEN),
+    ("FAIR", "Watch sustained load", YELLOW),
+    ("SERIOUS", "Reduce heavy work", GOLD),
+    ("CRITICAL", "Pause heavy work now", RED),
     ("UNKNOWN", "Pressure unavailable", DIM),
 ];
+
+// Visual ranges for the hottest chip sensor only. macOS supplies its own state.
+fn heat(hot: Option<u8>) -> (&'static str, Color) {
+    match hot {
+        None => ("", DIM),
+        Some(0..=69) => ("COOL", BLUE),
+        Some(70..=89) => ("WARM", YELLOW),
+        Some(90..=99) => ("HOT", GOLD),
+        Some(100..) => ("VERY HOT", RED),
+    }
+}
 const DIGITS: [[&str; 3]; 10] = [
     ["█▀█", "█ █", "█▄█"],
     ["▄█ ", " █ ", "▄█▄"],
@@ -41,6 +53,19 @@ fn temp(v: Option<u8>) -> String {
 }
 fn pct(v: Option<u8>) -> String {
     v.map_or_else(|| "—".into(), |n| format!("{n}%"))
+}
+// Leave a gap before the next column. Even short labels identify averages.
+fn gpu_line(load: Option<u8>, mhz: Option<u32>, width: u16) -> String {
+    let mut line = format!("GPU {}", pct(load));
+    let room = usize::from(width).saturating_sub(line.len());
+    if let Some(n) = mhz {
+        if room >= 14 {
+            line.push_str(&format!("  avg {n} MHz"));
+        } else if room >= 10 {
+            line.push_str(&format!("  ~{n}MHz"));
+        }
+    }
+    line
 }
 fn gib(n: u64) -> String {
     format!("{:.1}G", n as f64 / 1073741824.)
@@ -196,11 +221,25 @@ fn cpu(b: &mut Buffer, r: Rect, d: &Data, v: &View, p: Point) {
         (g, "GPU", p.gpu, gpu, false),
     ] {
         row(b, area, 0, format!("{label} {:>4}", pct(value)), color);
-        if area.width >= 18
+        let mut end = area.width.saturating_sub(2);
+        if !is_cpu
+            && area.width >= 20
+            && let Some(mhz) = d.gpu_mhz
+        {
+            let clock = if area.width >= 24 {
+                format!("avg {mhz:4} MHz")
+            } else {
+                format!("~{mhz:4}MHz")
+            };
+            end -= clock.len() as u16;
+            row(b, area.split_at_x(end).1, 0, clock, INK);
+            end -= 2;
+        }
+        if end >= 15
             && let Some(n) = value
         {
             let (_, mut meter) = area.split_at_x(10);
-            meter.width -= 2;
+            meter.width = end - 10;
             bar(b, meter, n, color);
         }
         if value.is_some() {
@@ -245,118 +284,109 @@ fn cpu(b: &mut Buffer, r: Rect, d: &Data, v: &View, p: Point) {
         row(b, num, 0, format!("{usage:>4}%"), INK);
     }
 }
-fn compact_temps(
-    b: &mut Buffer,
-    r: Rect,
-    hot: Option<u8>,
-    (label, detail, accent): (&str, &str, Color),
-) {
-    // Reserve room for a three-digit hotspot and the longest state, CRITICAL.
-    let (prefix, pressure) = match r.width {
-        48.. => ("Hotspot ", "macOS thermal pressure "),
-        32.. => ("", "macOS pressure "),
-        26.. => ("", "Pressure "),
-        17.. => ("", ""),
-        _ => {
-            row(b, r, 0, label, accent);
-            row(b, r, 1, temp(hot), INK);
-            return;
-        }
+fn compact_temps(b: &mut Buffer, r: Rect, t: &Thermal) {
+    let (label, detail, accent) = PRESSURE[t.pressure];
+    let (band, color) = heat(t.hot);
+    if r.width < 16 || r.height < 2 {
+        row(b, r, 0, label, accent);
+        row(b, r, 1, temp(t.hot), color);
+        return;
+    }
+    let (hot, pressure) = match r.width {
+        31.. => ("Chip hotspot    ", "macOS pressure  "),
+        26.. => ("Hotspot   ", "Pressure  "),
+        _ => ("", ""),
     };
     Line::from(vec![
-        format!("{prefix}{}  ", temp(hot)).fg(INK),
-        pressure.fg(DIM),
-        format!("● {label}").fg(accent),
+        hot.fg(DIM),
+        format!("{}  {band}", temp(t.hot)).fg(color).bold(),
     ])
     .render(r, b);
-    row(b, r, 1, detail, INK);
+    let mut state = Line::from(vec![
+        pressure.fg(DIM),
+        format!("● {label}").fg(accent).bold(),
+    ]);
+    if state.width() + 2 + detail.len() <= r.width as usize {
+        state.push_span(format!("  {detail}").fg(INK));
+    }
+    state.render(r.split_at_y(1).1, b);
 }
+
+fn large_temps(b: &mut Buffer, a: Rect, t: &Thermal) {
+    let (digits, right) = a.split_at_x((a.width - 24).clamp(20, 28));
+    let (_, text) = right.split_at_x(2);
+    let (band, color) = heat(t.hot);
+    if let Some(h) = t.hot {
+        let num = h.to_string();
+        let width = 4 * num.len() as u16;
+        let start = digits.x + (digits.width - width - band.len() as u16) / 2;
+        for (i, n) in num.bytes().enumerate() {
+            for (j, s) in DIGITS[(n - b'0') as usize].iter().enumerate() {
+                b.set_string(start + 4 * i as u16, digits.y + j as u16, s, color);
+            }
+        }
+        b.set_string(start + width, digits.y, "°C", color);
+        b.set_string(
+            start + width,
+            digits.y + 2,
+            band,
+            Style::new().fg(color).bold(),
+        );
+    } else {
+        row(b, digits, 1, "Unavailable", DIM);
+    }
+    for y in 0..3 {
+        b.set_string(right.x, right.y + y, "│", LINE);
+    }
+    let (label, detail, accent) = PRESSURE[t.pressure];
+    let heading = if text.width >= 22 {
+        "macOS thermal pressure"
+    } else {
+        "macOS pressure"
+    };
+    row(b, text, 0, heading, DIM);
+    b.set_string(
+        text.x,
+        text.y + 1,
+        format!("● {label}"),
+        Style::new().fg(accent).bold(),
+    );
+    if t.pressure < 4 {
+        let n = ((text.width - 11) / 4).min(4);
+        for i in 0..4 {
+            let active = i <= t.pressure as u16;
+            b.set_string(
+                text.x + 12 + i * n,
+                text.y + 1,
+                if active { "━" } else { "─" }.repeat(n as usize - 1),
+                if active { accent } else { LINE },
+            );
+        }
+    }
+    row(b, text, 2, detail, INK);
+}
+
 fn temps(b: &mut Buffer, r: Rect, d: &Data, m: usize) {
     let t = &d.thermal;
-    let (label, detail, mut accent) = LEVELS[t.pressure];
-    if m != 0 && t.pressure == 0 {
-        accent = MINT;
-    }
-    let title = if m == 2 {
+    let title = if t.fan_rpm.is_some() && r.width < 47 {
+        "temps"
+    } else if m == 2 {
         "temps  ·  hotspot history"
     } else {
         "temps  ·  chip hotspot"
     };
-    let a = panel(
-        b,
-        r,
-        title,
-        if m == 0 && t.pressure < 2 {
-            LILAC
-        } else {
-            accent
-        },
-        m,
-    );
-    let big = m != 2 && a.width >= 42 && a.height >= 6;
-    let mut next;
-    if big {
-        let (digits, text) = a.split_at_x(14 + (a.width - 42) / 3);
-        if let Some(h) = t.hot {
-            let num = h.to_string();
-            let offset = (digits.width.saturating_sub(num.len() as u16 * 4 + 2)) / 2;
-            for (i, n) in num.bytes().enumerate() {
-                for (j, s) in DIGITS[(n - b'0') as usize].iter().enumerate() {
-                    b.set_string(
-                        digits.x + offset + 4 * i as u16,
-                        digits.y + j as u16,
-                        s,
-                        INK,
-                    );
-                }
-            }
-            b.set_string(
-                digits.x + offset + 4 * num.len() as u16,
-                digits.y,
-                "°C",
-                INK,
-            );
-        } else {
-            row(b, digits, 1, "Unavailable", DIM);
-        }
-        row(b, text, 0, "macOS thermal pressure", DIM);
-        row(
-            b,
-            text,
-            1,
-            format!(
-                "● {label}   {}",
-                if t.pressure < 4 {
-                    format!("{}/4", t.pressure + 1)
-                } else {
-                    String::new()
-                }
-            ),
-            accent,
-        );
-        row(b, text, 2, detail, INK);
-        next = 4;
+    let a = panel(b, r, title, if m == 0 { LILAC } else { MINT }, m);
+    if let Some(rpm) = t.fan_rpm {
+        let fan = format!(" Fan {rpm} RPM ");
+        b.set_string(r.right() - 2 - fan.len() as u16, r.y, fan, BLUE);
+    }
+    let next = if m != 2 && a.width >= 42 && a.height >= 6 {
+        large_temps(b, a, t);
+        4
     } else {
-        compact_temps(b, a, t.hot, (label, detail, accent));
-        next = 2;
-    }
-    if m == 0 && a.height >= next + 3 && a.width >= 35 {
-        let width = a.width / 4;
-        for (i, (name, _, _)) in LEVELS.iter().take(4).enumerate() {
-            let active = i == t.pressure;
-            let x = a.x + a.width % 4 / 2 + width * i as u16;
-            let w = width as usize - 1;
-            let color = if active { accent } else { DIM };
-            b.set_string(
-                x,
-                a.y + next,
-                if active { "━" } else { "─" }.repeat(w),
-                color,
-            );
-            b.set_string(x, a.y + next + 1, format!("{name:^w$}"), color);
-        }
-        next += 2;
-    }
+        compact_temps(b, a, t);
+        2
+    };
     let mean = temp(t.mean);
     let batt = temp(t.battery);
     let history_width = if m == 2 && a.height >= next + 7 {
@@ -399,7 +429,7 @@ fn temps(b: &mut Buffer, r: Rect, d: &Data, m: usize) {
                 d,
                 |p| p.hot.map(|v| v.saturating_sub(low) as u64),
                 (high - low) as u64,
-                accent,
+                GOLD,
                 m,
             );
             return;
@@ -410,7 +440,7 @@ fn temps(b: &mut Buffer, r: Rect, d: &Data, m: usize) {
             d,
             |p| p.hot.map(u64::from),
             120,
-            if m == 0 { ROSE } else { accent },
+            if m == 0 { ROSE } else { MINT },
             m,
         );
     }
@@ -582,7 +612,8 @@ pub(super) fn task_rows(area: Rect, v: &View) -> usize {
 fn shortcuts(b: &mut Buffer) {
     let area = b.area;
     let w = area.width.min(53);
-    let h = area.height.min(15);
+    let legend = w >= 53 && area.height >= 19;
+    let h = if legend { 19 } else { area.height.min(15) };
     let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
     Clear.render(r, b);
     let a = panel(b, r, "ptop  ·  shortcuts", LILAC, 0);
@@ -608,6 +639,18 @@ fn shortcuts(b: &mut Buffer) {
         if a.width > 11 {
             row(b, a.split_at_x(11).1, i as u16, *label, INK);
         }
+    }
+    if legend {
+        row(b, a, 13, "─".repeat(a.width as usize), LINE);
+        row(b, a, 14, "ptop hotspot bands · °C", DIM);
+        Line::from(vec![
+            "<70 COOL  ".fg(BLUE),
+            "70–89 WARM  ".fg(YELLOW),
+            "90–99 HOT  ".fg(GOLD),
+            "100+ VERY HOT".fg(RED),
+        ])
+        .render(a.split_at_y(15).1, b);
+        row(b, a, 16, "macOS reports pressure separately.", INK);
     }
 }
 
@@ -678,14 +721,17 @@ pub(super) fn render(b: &mut Buffer, d: &Data, v: &View) {
     let m = v.design;
     let p = d.history.back().copied().unwrap_or_default();
     if area.width < 36 || area.height < 16 {
-        compact_temps(b, area, d.thermal.hot, LEVELS[d.thermal.pressure]);
-        row(
-            b,
-            area,
-            3,
-            format!("CPU {}%   GPU {}", p.cpu, pct(p.gpu)),
-            BLUE,
+        compact_temps(b, area, &d.thermal);
+        if let Some(rpm) = d.thermal.fan_rpm {
+            row(b, area, 2, format!("Fan {rpm} RPM"), DIM);
+        }
+        let cpu = format!("CPU {}%   ", p.cpu);
+        let gpu = gpu_line(
+            p.gpu,
+            d.gpu_mhz,
+            area.width.saturating_sub(cpu.len() as u16),
         );
+        row(b, area, 3, format!("{cpu}{gpu}"), BLUE);
         row(
             b,
             area,
@@ -719,8 +765,9 @@ pub(super) fn render(b: &mut Buffer, d: &Data, v: &View) {
         let (processor, stack) = body.split_at_y((body.height / 4).clamp(4, 7));
         let a = panel(b, processor, &format!("ptop  ·  {}", d.model), LILAC, m);
         let (c, g) = a.split_at_x(a.width / 2);
-        for (rect, key, value, color) in [(c, "CPU", Some(p.cpu), LILAC), (g, "GPU", p.gpu, BLUE)] {
-            row(b, rect, 0, format!("{key} {}", pct(value)), color);
+        row(b, c, 0, format!("CPU {}%", p.cpu), LILAC);
+        row(b, g, 0, gpu_line(p.gpu, d.gpu_mhz, g.width), BLUE);
+        for (rect, value, color) in [(c, Some(p.cpu), LILAC), (g, p.gpu, BLUE)] {
             if let Some(n) = value {
                 let (_, mut line) = rect.split_at_y(1);
                 line.width -= 2;
@@ -789,18 +836,21 @@ impl Split for Rect {
 pub(super) fn snapshot(d: &Data) -> String {
     let p = d.history.back().copied().unwrap_or_default();
     let t = &d.thermal;
-    let (state, detail, _) = LEVELS[t.pressure];
+    let (state, detail, _) = PRESSURE[t.pressure];
+    let (band, _) = heat(t.hot);
+    let fan = t
+        .fan_rpm
+        .map_or_else(String::new, |rpm| format!("  Fan {rpm} RPM"));
+    let gpu = gpu_line(p.gpu, d.gpu_mhz, u16::MAX);
+    let suffix = if band.is_empty() { "" } else { " " };
     format!(
-        "{}  CPU {}%  GPU {}  RAM {}%  Hotspot {}  Avg {}  Battery {}  macOS thermal pressure {} · {}",
+        "{}  CPU {}%  {gpu}  RAM {}%  Hotspot {}{suffix}{band}  Avg {}{fan}  Battery {}  macOS thermal pressure {state} · {detail}",
         d.model,
         p.cpu,
-        pct(p.gpu),
         p.mem,
         temp(t.hot),
         temp(t.mean),
         temp(t.battery),
-        state,
-        detail
     )
 }
 

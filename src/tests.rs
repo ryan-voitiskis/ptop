@@ -10,7 +10,9 @@ fn fixture(pressure: usize) -> Data {
             hot: (hot > 0).then_some(hot),
             mean: (hot > 0).then_some(hot.saturating_sub(8)),
             battery: Some(35),
+            fan_rpm: Some(2450),
         },
+        gpu_mhz: Some(1350),
         used: 17_300_000_000,
         total: 24 << 30,
         swap: 2_300_000_000,
@@ -122,7 +124,7 @@ fn geometry_and_warnings() {
         (162, 60),
     ] {
         for design in 0..3 {
-            for (state, word) in ["NORMAL", "WARM", "SERIOUS", "CRITICAL", "UNKNOWN"]
+            for (state, word) in ["NOMINAL", "FAIR", "SERIOUS", "CRITICAL", "UNKNOWN"]
                 .iter()
                 .enumerate()
             {
@@ -151,14 +153,14 @@ fn geometry_and_warnings() {
 }
 
 #[test]
-fn high_hotspot_stays_neutral_as_pressure_changes() {
+fn high_hotspot_is_independent_of_macos_pressure() {
     let mut d = fixture(0);
     d.thermal.hot = Some(100);
     d.history.back_mut().unwrap().hot = d.thermal.hot;
-    for (pressure, label) in [(0, "NORMAL"), (3, "CRITICAL")] {
+    for (pressure, label) in [(0, "NOMINAL"), (3, "CRITICAL")] {
         d.thermal.pressure = pressure;
         let text = ui::snapshot(&d);
-        assert!(text.contains("Hotspot 100°C"));
+        assert!(text.contains("Hotspot 100°C VERY HOT"));
         assert!(text.contains(&format!("macOS thermal pressure {label}")));
         assert!(!text.contains("throttl"));
         for design in 0..3 {
@@ -185,12 +187,114 @@ fn high_hotspot_stays_neutral_as_pressure_changes() {
                 } else {
                     "100°C"
                 };
-                let ink = ratatui::style::Color::Rgb(241, 247, 244);
-                assert!(cells(hot).iter().all(|c| c.symbol() == " " || c.fg == ink));
-                assert!(cells(&format!("● {label}")).iter().all(|c| c.fg != ink));
+                let red = ratatui::style::Color::Rgb(255, 98, 105);
+                for key in [hot, "VERY HOT"] {
+                    assert!(cells(key).iter().all(|c| c.symbol() == " " || c.fg == red));
+                }
+                let state_colour = if pressure == 0 {
+                    ratatui::style::Color::Rgb(80, 250, 123)
+                } else {
+                    red
+                };
+                assert!(
+                    cells(&format!("● {label}"))
+                        .iter()
+                        .all(|c| c.fg == state_colour)
+                );
+                assert!(rows.iter().any(|r| r.contains("Fan 2450 RPM")));
                 assert!(rows.iter().any(|r| r.to_lowercase().contains("pressure")));
             }
         }
+    }
+}
+
+#[test]
+fn temperature_bands_never_change_the_pressure_report() {
+    let mut d = fixture(0);
+    for (hot, label) in [
+        (69, "COOL"),
+        (70, "WARM"),
+        (89, "WARM"),
+        (90, "HOT"),
+        (96, "HOT"),
+        (99, "HOT"),
+        (100, "VERY HOT"),
+    ] {
+        d.thermal.hot = Some(hot);
+        let text = ui::snapshot(&d);
+        assert!(text.contains(&format!("Hotspot {hot}°C {label}  ")));
+        assert!(text.contains("macOS thermal pressure NOMINAL"));
+    }
+}
+
+#[test]
+fn clocks_and_fans_need_valid_samples() {
+    let mut d = fixture(0);
+    d.thermal.fan_rpm = Some(0);
+    for design in 0..3 {
+        let view = View {
+            design,
+            ..View::default()
+        };
+        let mut b = Buffer::empty(Rect::new(0, 0, 137, 52));
+        ui::render(&mut b, &d, &view);
+        let text = lines(&b).join(" ");
+        for key in ["1350 MHz", "Fan 0 RPM"] {
+            assert!(text.contains(key), "{key} missing in {design}");
+            assert!(ui::snapshot(&d).contains(key));
+        }
+    }
+    d.gpu_mhz = None;
+    d.thermal.fan_rpm = None;
+    let mut b = Buffer::empty(Rect::new(0, 0, 137, 52));
+    ui::render(&mut b, &d, &View::default());
+    for text in [lines(&b).join(" "), ui::snapshot(&d)] {
+        assert!(!text.contains("RPM") && !text.contains("MHz"));
+    }
+}
+
+#[test]
+fn narrow_and_wide_panels_keep_all_temperature_labels() {
+    let mut d = fixture(3);
+    d.thermal.fan_rpm = Some(12_345);
+    for design in 0..3 {
+        let view = View {
+            design,
+            ..View::default()
+        };
+        for width in [
+            25, 26, 30, 31, 35, 36, 42, 48, 75, 76, 80, 98, 102, 103, 104, 105, 110, 112, 137,
+        ] {
+            let mut b = Buffer::empty(Rect::new(0, 0, width, 36));
+            ui::render(&mut b, &d, &view);
+            let text = lines(&b).join(" ");
+            for key in ["VERY HOT", "● CRITICAL", "Fan 12345 RPM"] {
+                assert!(text.contains(key), "{key} at {width} in {design}");
+            }
+        }
+    }
+}
+
+#[test]
+fn help_explains_the_hotspot_scale() {
+    let mut b = Buffer::empty(Rect::new(0, 0, 80, 24));
+    ui::render(
+        &mut b,
+        &fixture(1),
+        &View {
+            help: true,
+            ..View::default()
+        },
+    );
+    let text = lines(&b).join(" ");
+    for phrase in [
+        "<70 COOL",
+        "70–89 WARM",
+        "90–99 HOT",
+        "100+ VERY HOT",
+        "macOS reports pressure separately.",
+    ] {
+        assert!(text.contains(phrase));
     }
 }
 
