@@ -1,7 +1,7 @@
 use super::*;
 use ratatui::{buffer::Buffer, layout::Rect};
 
-fn fixture(pressure: usize) -> Data {
+pub fn fixture(pressure: usize) -> Data {
     let hot = [78, 89, 96, 103, 0][pressure];
     let mut d = Data {
         model: "Apple M5".into(),
