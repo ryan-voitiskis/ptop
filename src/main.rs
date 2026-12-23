@@ -5,7 +5,7 @@ mod processes;
 mod ui;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
-use ratatui::{Terminal, backend::CrosstermBackend};
+use ratatui::backend::CrosstermBackend;
 use std::{
     collections::VecDeque,
     io::{self, IsTerminal},
@@ -285,12 +285,12 @@ fn run(mut v: View) -> io::Result<()> {
     enable_raw_mode()?;
     let _restore = RestoreTerminal;
     crossterm::execute!(io::stdout(), EnterAlternateScreen)?;
-    // Ratatui flushes after every frame. Batch the small ANSI writes until then.
+    // The screen flushes after every frame. Batch the small ANSI writes until then.
     let writer = io::BufWriter::with_capacity(32 * 1024, io::stdout());
-    let mut terminal = Terminal::new(output::Grouped(CrosstermBackend::new(writer)))?;
+    let mut screen = output::Screen::new(CrosstermBackend::new(writer))?;
     let mut monitor = Monitor::new();
     let mut d = Data::default();
-    monitor.update(&mut d, &v, ui::shows_tasks(terminal.get_frame().area(), &v));
+    monitor.update(&mut d, &v, ui::shows_tasks(screen.area(), &v));
     let mut next = Instant::now() + v.interval();
     let mut history_interval = v.interval();
     loop {
@@ -307,10 +307,10 @@ fn run(mut v: View) -> io::Result<()> {
                 history_interval = v.interval();
             }
             next = Instant::now() + v.interval();
-            monitor.update(&mut d, &v, ui::shows_tasks(terminal.get_frame().area(), &v));
+            monitor.update(&mut d, &v, ui::shows_tasks(screen.area(), &v));
         }
-        let frame = terminal.draw(|frame| ui::render(frame.buffer_mut(), &d, &v))?;
-        if !ui::full(frame.area) {
+        let area = screen.draw(|b| ui::render(b, &d, &v))?;
+        if !ui::full(area) {
             // Keep the query when a split shrinks, but never type into an invisible editor.
             v.editing = false;
         }
@@ -325,10 +325,10 @@ fn run(mut v: View) -> io::Result<()> {
             };
             let was_hidden = v.hide_tasks;
             let interval = v.interval();
-            if key.code == KeyCode::Char('/') && !v.editing && !ui::full(frame.area) {
+            if key.code == KeyCode::Char('/') && !v.editing && !ui::full(area) {
                 break;
             }
-            if v.key(key, &mut d, ui::task_rows(frame.area, &v)) {
+            if v.key(key, &mut d, ui::task_rows(area, &v)) {
                 return Ok(());
             }
             if was_hidden && !v.hide_tasks {

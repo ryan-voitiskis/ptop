@@ -92,7 +92,7 @@ These bands are a visual guide chosen for ptop. They cannot establish Apple’s 
 
 Temperature sensors, AppleSMC fan readings, the IOAccelerator load counter and IOReport GPU states use private macOS interfaces. Availability varies by hardware and OS version. Missing readings show a dash or Unavailable. Optional fan and frequency labels disappear when unsupported or when no valid sample is available.
 
-ptop uses native macOS process and network counters. It skips process arguments, environment variables and disk scans. [Ratatui](https://ratatui.rs/concepts/rendering/under-the-hood/) identifies changed cells. For small updates, ptop groups single-column cells by colour to reduce terminal traffic. Large updates and changes with wide characters keep their original draw order. Pausing waits for input.
+ptop uses native macOS process and network counters. It skips process arguments, environment variables and disk scans. [Ratatui](https://ratatui.rs/) draws each frame, and ptop compares it with the last one to send the cells that changed. For small updates, it groups single-column cells by colour to reduce terminal traffic. Large updates and changes with wide characters keep their original draw order. Pausing waits for input.
 
 The layout takes inspiration from [btop](https://github.com/aristocratos/btop). This Rust implementation runs independently and leaves btop’s configuration alone.
 
