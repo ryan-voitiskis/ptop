@@ -299,6 +299,30 @@ fn help_explains_the_hotspot_scale() {
 }
 
 #[test]
+fn battery_gauges_are_read_with_the_gpu_clock() {
+    let mut monitor = Monitor::new();
+    let mut d = Data::default();
+    let mut reads = Vec::new();
+    for tick in 0..9 {
+        let due = monitor.ticks_to_clock == 0;
+        // No gauge reports 200. Keep that, or a failed reading, until the next is due.
+        let last = (tick % 2 == 0).then_some(200);
+        d.thermal.battery = last;
+        let reads_before = monitor.sensors.battery_reads.get();
+        monitor.update(&mut d, &View::default(), false);
+        let reads_now = monitor.sensors.battery_reads.get() - reads_before;
+        assert_eq!(reads_now, usize::from(due));
+        if due {
+            reads.push(tick);
+            assert_ne!(d.thermal.battery, Some(200));
+        } else {
+            assert_eq!(d.thermal.battery, last);
+        }
+    }
+    assert_eq!(reads[2] - reads[1], 4);
+}
+
+#[test]
 fn no_false_zero() {
     let mut d = fixture(4);
     d.history.back_mut().unwrap().gpu = None;

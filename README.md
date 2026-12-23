@@ -81,7 +81,7 @@ The hotspot and macOS pressure have independent indicators. Press `?` for the te
 
 These bands are a visual guide chosen for ptop. They cannot establish Apple’s hardware limits or confirm throttling.
 
-- **Hotspot** is the hottest recognised chip sensor. Avg covers the current chip sensors and Peak covers the hotspot history in view. Readings refresh every tick. ptop rediscovers sensors once a minute, sooner if chip readings disappear.
+- **Hotspot** is the hottest recognised chip sensor. Avg covers the current chip sensors and Peak covers the hotspot history in view. Readings refresh every tick, except battery temperature, which normally refreshes every four seconds, or eight in eco mode. ptop rediscovers sensors once a minute, sooner if chip readings disappear.
 - **Pressure** is the [macOS assessment](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum). Nominal, Fair, Serious and Critical are Apple’s four states. Unknown means the state is unavailable.
 - **Fan** shows the fastest measured fan in RPM, including zero for a stopped fan. ptop only reads the tachometers. It never changes fan settings.
 - **GPU MHz** estimates the average frequency while the GPU was active. ptop weights each frequency by time spent at that frequency and excludes idle time. After the initial sample, it refreshes every four seconds, or eight in eco mode. GPU utilisation still updates every tick. A snapshot uses its short startup interval.

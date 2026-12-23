@@ -87,7 +87,14 @@ impl Monitor {
     fn update(&mut self, d: &mut Data, v: &View, show_tasks: bool) {
         // Sensor discovery and the first thermal read fit inside the CPU
         // baseline interval. Wait only for what is left of that interval.
-        d.thermal = self.sensors.thermal();
+        d.thermal = Thermal {
+            battery: d.thermal.battery,
+            ..self.sensors.thermal()
+        };
+        // The battery gauges update only every few seconds. Read them with the GPU clock.
+        if self.ticks_to_clock == 0 {
+            d.thermal.battery = self.sensors.battery();
+        }
         if d.model.is_empty() {
             std::thread::sleep(
                 sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.saturating_sub(self.last.elapsed()),
