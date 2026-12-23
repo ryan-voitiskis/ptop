@@ -23,7 +23,7 @@ The [Homebrew tap](https://github.com/ryan-voitiskis/homebrew-ptop) installs the
 Use Rust 1.88 or newer and the macOS command line tools on an Apple Silicon Mac.
 
 ```sh
-cargo install --git https://github.com/ryan-voitiskis/ptop --tag v0.2.0 --locked
+cargo install --git https://github.com/ryan-voitiskis/ptop --tag v0.2.1 --locked
 ```
 
 </details>
