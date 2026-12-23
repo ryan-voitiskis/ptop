@@ -61,6 +61,8 @@ pub struct Sensors {
     fans: Option<fans::Fans>,
     stats_key: CFString,
     utilization_key: CFString,
+    #[cfg(test)]
+    pub battery_reads: std::cell::Cell<usize>,
 }
 
 impl Sensors {
@@ -82,6 +84,8 @@ impl Sensors {
                 fans: fans::Fans::new(),
                 stats_key: CFString::new("PerformanceStatistics"),
                 utilization_key: CFString::new("Device Utilization %"),
+                #[cfg(test)]
+                battery_reads: Default::default(),
             }
         }
     }
@@ -184,31 +188,10 @@ impl Sensors {
         };
         let mut sum = 0.;
         let mut count = 0;
-        // SAFETY: Each probe owns its service. Read and release a fresh event per sample.
-        unsafe {
-            const TEMPERATURE: i32 = 15;
-            for probe in &self.probes {
-                let Some(event) = owned(IOHIDServiceClientCopyEvent(
-                    probe.service.as_CFTypeRef(),
-                    TEMPERATURE,
-                    0,
-                    0,
-                )) else {
-                    continue;
-                };
-                let value = IOHIDEventGetFloatValue(event.as_CFTypeRef(), TEMPERATURE << 16);
-                if !(value > 0. && value < 150.) {
-                    continue;
-                }
-                let degrees = value.round() as u8;
-                if probe.battery {
-                    t.battery = Some(t.battery.unwrap_or(0).max(degrees));
-                } else {
-                    sum += value;
-                    count += 1;
-                    t.hot = Some(t.hot.unwrap_or(0).max(degrees));
-                }
-            }
+        for value in self.temperatures(false) {
+            sum += value;
+            count += 1;
+            t.hot = Some(t.hot.unwrap_or(0).max(value.round() as u8));
         }
         if count > 0 {
             t.mean = Some((sum / count as f64).round() as u8);
@@ -217,6 +200,30 @@ impl Sensors {
             self.next_scan = self.next_scan.min(now + Duration::from_secs(5));
         }
         t
+    }
+
+    /// The hottest battery gauge. `thermal` finds the gauges.
+    pub fn battery(&self) -> Option<u8> {
+        #[cfg(test)]
+        self.battery_reads.update(|reads| reads + 1);
+        self.temperatures(true)
+            .map(|value| value.round() as u8)
+            .max()
+    }
+
+    fn temperatures(&self, battery: bool) -> impl Iterator<Item = f64> {
+        const TEMPERATURE: i32 = 15;
+        let probes = self
+            .probes
+            .iter()
+            .filter(move |probe| probe.battery == battery);
+        // SAFETY: Each probe owns its service. Read and release a fresh event per sample.
+        probes.filter_map(|probe| unsafe {
+            let service = probe.service.as_CFTypeRef();
+            let event = owned(IOHIDServiceClientCopyEvent(service, TEMPERATURE, 0, 0))?;
+            let value = IOHIDEventGetFloatValue(event.as_CFTypeRef(), TEMPERATURE << 16);
+            (value > 0. && value < 150.).then_some(value)
+        })
     }
 }
 impl Drop for Sensors {
