@@ -5,6 +5,8 @@ use std::{collections::HashMap, mem};
 #[derive(Default)]
 pub struct Processes {
     pids: Vec<libc::pid_t>,
+    /// This user's processes, sorted. Empty for root, which can read other users' too.
+    owned: Vec<libc::pid_t>,
     previous: HashMap<u32, Previous>,
     last: u64,
 }
@@ -14,6 +16,7 @@ struct Previous {
     sample: Option<Sample>,
     image: Option<(u64, i32)>,
     name: String,
+    refused: bool,
     updated: u64,
 }
 
@@ -33,27 +36,43 @@ impl Sample {
     }
 }
 
-impl Processes {
-    fn list(&mut self) -> usize {
-        loop {
-            if self.pids.is_empty() {
-                self.pids.resize(1024, 0);
-            }
-            let bytes = mem::size_of_val(self.pids.as_slice());
-            // SAFETY: libproc takes the buffer size in bytes and returns a PID count.
-            let n = unsafe { libc::proc_listallpids(self.pids.as_mut_ptr().cast(), bytes as i32) };
-            if n <= 0 {
-                return 0;
-            }
-            if (n as usize) < self.pids.len() {
-                return n as usize;
-            }
-            self.pids.resize(self.pids.len() * 2, 0);
+/// List every process, or only those with this effective user.
+fn list(pids: &mut Vec<libc::pid_t>, user: Option<libc::uid_t>) {
+    const PROC_ALL_PIDS: u32 = 1;
+    const PROC_UID_ONLY: u32 = 4;
+    let (kind, id) = user.map_or((PROC_ALL_PIDS, 0), |id| (PROC_UID_ONLY, id));
+    let mut capacity = pids.capacity().max(1024);
+    loop {
+        pids.resize(capacity, 0);
+        let bytes = mem::size_of_val(pids.as_slice());
+        // SAFETY: libproc takes the buffer size and returns how much it filled, in bytes.
+        let n = unsafe { libc::proc_listpids(kind, id, pids.as_mut_ptr().cast(), bytes as i32) };
+        let count = usize::try_from(n).unwrap_or(0) / size_of::<libc::pid_t>();
+        if count < capacity {
+            return pids.truncate(count);
         }
+        capacity *= 2;
+    }
+}
+
+impl Processes {
+    pub fn refresh(&mut self, tasks: &mut Vec<Task>) {
+        list(&mut self.pids, None);
+        // SAFETY: geteuid always succeeds.
+        let user = unsafe { libc::geteuid() };
+        if user != 0 {
+            list(&mut self.owned, Some(user));
+            self.owned.sort_unstable();
+        }
+        self.scan(tasks, task_info);
     }
 
-    pub fn refresh(&mut self, tasks: &mut Vec<Task>) {
-        let count = self.list();
+    fn scan(
+        &mut self,
+        tasks: &mut Vec<Task>,
+        mut read: impl FnMut(libc::pid_t) -> Option<libc::proc_taskallinfo>,
+    ) {
+        let count = self.pids.len();
         // Use the same Mach clock as pti_total_user/system, including on Apple Silicon.
         #[allow(deprecated)]
         let now = unsafe { libc::mach_absolute_time() };
@@ -68,9 +87,15 @@ impl Processes {
         tasks.reserve(count);
         self.previous
             .reserve(count.saturating_sub(self.previous.len()));
-        for &pid in &self.pids[..count] {
+        for &pid in &self.pids {
             let prev = self.previous.entry(pid as u32).or_default();
-            let (cpu, mem) = if let Some(info) = task_info(pid) {
+            // macOS normally lets only root read other users' counters, and refusing
+            // takes longer than a read. Don't ask again until this user owns the PID.
+            let ask =
+                !prev.refused || self.owned.is_empty() || self.owned.binary_search(&pid).is_ok();
+            let info = if ask { read(pid) } else { None };
+            prev.refused = info.is_none();
+            let (cpu, mem) = if let Some(info) = info {
                 let bsd = info.pbsd;
                 prev.program_name(pid, &bsd);
                 let sample = Sample {
@@ -215,6 +240,66 @@ mod tests {
         assert_eq!(name, "—");
         clean(&mut name, b"\rtest\nprocess\0");
         assert_eq!(name, "testprocess");
+    }
+
+    #[test]
+    fn refused_counters_are_read_again_once_this_user_owns_the_process() {
+        let me = std::process::id() as i32;
+        let mut processes = Processes::default();
+        processes.pids.push(me);
+        let mut tasks = Vec::new();
+        let mut time = 0;
+        // Scan as if macOS allows or refuses the read. Return how many reads that took,
+        // and whether the task then shows memory and CPU.
+        let mut scan = |owned: &[i32], allow: bool| {
+            let mut reads = 0;
+            processes.owned = owned.to_vec();
+            processes.scan(&mut tasks, |pid| {
+                reads += 1;
+                time += 1000;
+                let mut info = task_info(pid).filter(|_| allow)?;
+                info.ptinfo.pti_total_user = time;
+                info.ptinfo.pti_total_system = 0;
+                Some(info)
+            });
+            (reads, tasks[0].mem > 0, tasks[0].cpu.map(|cpu| cpu > 0.))
+        };
+        assert_eq!(scan(&[1, me], true), (1, true, None));
+        assert_eq!(scan(&[1, me], true), (1, true, Some(true)));
+        assert_eq!(scan(&[1], false), (1, false, None));
+        assert_eq!(scan(&[1], true), (0, false, None));
+        assert_eq!(scan(&[1], true), (0, false, None));
+        // CPU needs two readings in a row, so it starts again.
+        assert_eq!(scan(&[1, me], true), (1, true, None));
+        assert_eq!(scan(&[1, me], true), (1, true, Some(true)));
+        // Without a list, as for root, ptop always asks.
+        assert_eq!(scan(&[], false), (1, false, None));
+        assert_eq!(scan(&[], true), (1, true, None));
+    }
+
+    #[test]
+    fn processes_can_be_listed_by_user() {
+        let me = std::process::id() as i32;
+        // SAFETY: geteuid always succeeds.
+        let user = unsafe { libc::geteuid() };
+        let mut pids = Vec::new();
+        for (filter, listed) in [(None, true), (Some(user), true), (Some(user ^ 1), false)] {
+            list(&mut pids, filter);
+            assert_eq!(pids.contains(&me), listed, "{filter:?}");
+        }
+        // A refresh replaces the old list.
+        let mut processes = Processes {
+            owned: vec![1],
+            ..Processes::default()
+        };
+        let mut tasks = Vec::new();
+        processes.refresh(&mut tasks);
+        assert!(tasks.iter().any(|t| t.pid == me as u32 && t.mem > 0));
+        if user != 0 {
+            // Process 1 belongs to root.
+            assert!(processes.owned.contains(&me) && !processes.owned.contains(&1));
+            assert!(processes.owned.is_sorted());
+        }
     }
 
     #[test]
