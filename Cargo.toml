@@ -1,6 +1,6 @@
 [package]
 name = "ptop"
-version = "0.2.2"
+version = "0.2.3"
 description = "A lightweight thermal and system monitor for Apple Silicon Macs"
 license = "MIT"
 repository = "https://github.com/ryan-voitiskis/ptop"
@@ -15,6 +15,7 @@ sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2.191"
+mio = { version = "1", features = ["os-poll", "os-ext"] }
 core-foundation = "0.10"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo"] }
 objc2 = "0.6"

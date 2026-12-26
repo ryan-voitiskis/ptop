@@ -517,11 +517,12 @@ dependencies = [
 
 [[package]]
 name = "ptop"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "core-foundation",
  "crossterm",
  "libc",
+ "mio",
  "objc2",
  "objc2-foundation",
  "ratatui",

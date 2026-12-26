@@ -23,7 +23,7 @@ The [Homebrew tap](https://github.com/ryan-voitiskis/homebrew-ptop) installs the
 Use Rust 1.88 or newer and the macOS command line tools on an Apple Silicon Mac.
 
 ```sh
-cargo install --git https://github.com/ryan-voitiskis/ptop --tag v0.2.2 --locked
+cargo install --git https://github.com/ryan-voitiskis/ptop --tag v0.2.3 --locked
 ```
 
 </details>
@@ -38,7 +38,7 @@ ssh -Ct my-mac ptop --eco      # Compression and less frequent updates
 ssh my-mac ptop                # Single reading for scripts
 ```
 
-Use a UTF-8 terminal with Braille characters and true colour for the full display. Piped input, piped output and terminals with zero rows or columns select a single reading. Press `q` or Ctrl-C to leave the dashboard. A desktop Mac without a battery shows a dash for that reading.
+Use a UTF-8 terminal with Braille characters and true colour for the full display. Piped input, piped output and terminals with zero rows or columns select a single reading. Press `q` or Ctrl-C to leave the dashboard. ptop also exits when its terminal closes, even while paused. A desktop Mac without a battery shows a dash for that reading.
 
 ## Dashboard
 
@@ -118,6 +118,8 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo test --locked --release
+cargo build --locked --release
+python3 tests/terminal_hangup.py ./target/release/ptop
 cargo run --locked --release
 ```
 

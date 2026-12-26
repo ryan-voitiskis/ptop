@@ -312,7 +312,37 @@ impl Drop for RestoreTerminal {
     }
 }
 
+// A multiplexer can close the PTY without sending us SIGHUP. Crossterm 0.29
+// retries EOF inside its input loop, so a timeout around event::poll cannot
+// interrupt it. Watch for EOF on a separate kqueue without reading any keys.
+fn watch_hangup() -> io::Result<()> {
+    use mio::{Events, Interest, Poll, Token, unix::SourceFd};
+
+    let mut poll = Poll::new()?;
+    poll.registry().register(
+        &mut SourceFd(&libc::STDIN_FILENO),
+        Token(0),
+        Interest::READABLE,
+    )?;
+    std::thread::Builder::new()
+        .name("terminal-hangup".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let mut events = Events::with_capacity(1);
+            loop {
+                match poll.poll(&mut events, None) {
+                    Ok(()) if events.iter().any(|e| e.is_read_closed()) => std::process::exit(0),
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
+                }
+            }
+        })?;
+    Ok(())
+}
+
 fn run(mut v: View) -> io::Result<()> {
+    watch_hangup()?;
     enable_raw_mode()?;
     let _restore = RestoreTerminal;
     // The first diff assumes a blank screen, even if a multiplexer ignores 1049h.
