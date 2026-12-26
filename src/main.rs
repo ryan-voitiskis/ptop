@@ -4,7 +4,7 @@ mod output;
 mod processes;
 mod ui;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::terminal::{EnterAlternateScreen, enable_raw_mode};
+use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, enable_raw_mode};
 use ratatui::backend::CrosstermBackend;
 use std::{
     collections::VecDeque,
@@ -228,8 +228,18 @@ impl View {
         if key.kind == KeyEventKind::Release {
             return false;
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == Char('c') {
-            return true;
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                Char('c') => return true,
+                // Some SSH clients send Backspace as ^H instead of DEL.
+                Char('h') if self.editing => {
+                    self.filter.pop();
+                }
+                Char('u') if self.editing => self.filter.clear(),
+                _ => return false,
+            }
+            self.scroll = 0;
+            return false;
         }
         if self.help {
             self.help = false;
@@ -305,7 +315,8 @@ impl Drop for RestoreTerminal {
 fn run(mut v: View) -> io::Result<()> {
     enable_raw_mode()?;
     let _restore = RestoreTerminal;
-    crossterm::execute!(io::stdout(), EnterAlternateScreen)?;
+    // The first diff assumes a blank screen, even if a multiplexer ignores 1049h.
+    crossterm::execute!(io::stdout(), EnterAlternateScreen, Clear(ClearType::All))?;
     // The screen flushes after every frame. Batch the small ANSI writes until then.
     let writer = io::BufWriter::with_capacity(32 * 1024, io::stdout());
     let mut screen = output::Screen::new(CrosstermBackend::new(writer))?;
@@ -331,10 +342,9 @@ fn run(mut v: View) -> io::Result<()> {
             monitor.update(&mut d, &v, ui::shows_tasks(screen.area(), &v));
         }
         let area = screen.draw(|b| ui::render(b, &d, &v))?;
-        if !ui::full(area) {
-            // Keep the query when a split shrinks, but never type into an invisible editor.
-            v.editing = false;
-        }
+        // A split can shrink while a modal is open. Hidden controls must not eat keys.
+        v.editing &= ui::full(area);
+        v.help &= !ui::tiny(area);
         if !v.paused && !event::poll(next.saturating_duration_since(Instant::now()))? {
             continue;
         }
@@ -346,7 +356,9 @@ fn run(mut v: View) -> io::Result<()> {
             };
             let was_hidden = v.hide_tasks;
             let interval = v.interval();
-            if key.code == KeyCode::Char('/') && !v.editing && !ui::full(area) {
+            if (key.code == KeyCode::Char('/') && !ui::full(area) && !v.help)
+                || (key.code == KeyCode::Char('?') && ui::tiny(area))
+            {
                 break;
             }
             if v.key(key, &mut d, ui::task_rows(area, &v)) {

@@ -326,6 +326,42 @@ fn narrow_and_wide_panels_keep_all_temperature_labels() {
 }
 
 #[test]
+fn layout_boundaries_fit_with_help_and_processes_toggled() {
+    let mut d = fixture(3);
+    d.thermal.fan = Some(FanSpeed::new(20_000, Some(20_000)));
+    for width in [
+        0, 1, 15, 16, 25, 26, 30, 31, 35, 36, 49, 50, 52, 53, 75, 76, 112, 118,
+    ] {
+        for height in [0, 1, 8, 15, 16, 18, 19, 21, 22, 36] {
+            let area = Rect::new(0, 0, width, height);
+            let mut b = Buffer::empty(area);
+            for design in 0..3 {
+                for (hide_tasks, help) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let view = View {
+                        design,
+                        hide_tasks,
+                        help,
+                        ..View::default()
+                    };
+                    b.reset();
+                    ui::render(&mut b, &d, &view);
+                    if !help && width >= 20 && height >= 3 {
+                        assert!(
+                            lines(&b)
+                                .iter()
+                                .any(|line| line.contains("Fan 20000 RPM (100%)")),
+                            "{width}×{height}, design {design}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn help_explains_the_hotspot_scale() {
     let mut b = Buffer::empty(Rect::new(0, 0, 80, 24));
     ui::render(
@@ -466,6 +502,25 @@ fn compact_splits_keep_readings_and_hide_processes() {
             );
         }
     }
+}
+
+#[test]
+fn control_keys_do_not_trigger_plain_shortcuts_or_enter_filter_text() {
+    let mut d = fixture(0);
+    let mut v = View::default();
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    for c in ['s', 'q', 'p'] {
+        assert!(!v.key(ctrl(c), &mut d, 8));
+    }
+    assert!(!v.sort_mem && !v.hide_tasks);
+    v.editing = true;
+    v.filter = "nodé".into();
+    assert!(!v.key(ctrl('h'), &mut d, 8));
+    assert!(!v.key(ctrl('a'), &mut d, 8));
+    assert_eq!(v.filter, "nod");
+    assert!(!v.key(ctrl('u'), &mut d, 8));
+    assert!(v.filter.is_empty() && v.editing);
+    assert!(v.key(ctrl('c'), &mut d, 8));
 }
 
 #[test]

@@ -62,7 +62,7 @@ At 36 × 16 and above, narrower splits keep the two processor meters, temperatur
 | --- | --- |
 | `t` / `e` | Cycle the three views / toggle eco mode |
 | `p` / `s` | Toggle the process panel / sort by CPU or memory |
-| `/` | Find a program or PID. Enter keeps the filter and Esc clears it. |
+| `/` | Find a program or PID. Enter keeps the filter, Ctrl-U clears the text and Esc clears the filter. |
 | ↑ ↓ / Page Up / Page Down | Scroll the process list |
 | Home / End | Jump to the first or last page |
 | Space | Pause or resume sampling |
@@ -116,6 +116,7 @@ In a separate test with 16 alternating runs per build on each host, median `ptop
 ```sh
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 cargo test --locked --release
 cargo run --locked --release
 ```

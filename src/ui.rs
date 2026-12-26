@@ -705,6 +705,9 @@ fn shortcuts(b: &mut Buffer) {
     }
 }
 
+pub(super) fn tiny(area: Rect) -> bool {
+    area.width < 36 || area.height < 16
+}
 pub(super) fn full(area: Rect) -> bool {
     area.width >= 76 && area.height >= 22
 }
@@ -771,7 +774,7 @@ pub(super) fn render(b: &mut Buffer, d: &Data, v: &View) {
     let area = b.area;
     let m = v.design;
     let p = d.history.back().copied().unwrap_or_default();
-    if area.width < 36 || area.height < 16 {
+    if tiny(area) {
         compact_temps(b, area, &d.thermal);
         if let Some(fan) = d.thermal.fan {
             let mut label = fan.to_string();
