@@ -13,13 +13,27 @@ use std::{
 };
 use sysinfo::System;
 
+#[derive(Clone, Copy, Debug)]
+struct FanSpeed {
+    rpm: u32,
+    percent: Option<u8>,
+}
+impl FanSpeed {
+    fn new(rpm: u32, max_rpm: Option<u32>) -> Self {
+        // Round to the nearest percent, tolerating small tachometer overshoots.
+        let percent = max_rpm
+            .and_then(|max| (rpm * 100 + max / 2).checked_div(max))
+            .map(|n| n.min(100) as u8);
+        Self { rpm, percent }
+    }
+}
 #[derive(Default, Debug)]
 struct Thermal {
     hot: Option<u8>,
     mean: Option<u8>,
     battery: Option<u8>,
     pressure: usize,
-    fan_rpm: Option<u32>,
+    fan: Option<FanSpeed>,
 }
 #[derive(Default, Clone, Copy)]
 struct Point {

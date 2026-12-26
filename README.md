@@ -83,7 +83,7 @@ These bands are a visual guide chosen for ptop. They cannot establish Apple’s 
 
 - **Hotspot** is the hottest recognised chip sensor. Avg covers the current chip sensors and Peak covers the hotspot history in view. Readings refresh every tick, except battery temperature, which normally refreshes every four seconds, or eight in eco mode. ptop rediscovers sensors once a minute, sooner if chip readings disappear.
 - **Pressure** is the [macOS assessment](https://developer.apple.com/documentation/foundation/processinfo/thermalstate-swift.enum). Nominal, Fair, Serious and Critical are Apple’s four states. Unknown means the state is unavailable.
-- **Fan** shows the fastest measured fan in RPM, including zero for a stopped fan. ptop only reads the tachometers. It never changes fan settings.
+- **Fan** shows the fastest fan’s measured speed and percentage of its hardware maximum, e.g. `Fan 2615 RPM (53%)`. If the maximum is unavailable, only RPM appears. ptop reads the maximum once per fan at startup and never changes fan settings.
 - **GPU MHz** estimates the average frequency while the GPU was active. ptop weights each frequency by time spent at that frequency and excludes idle time. After the initial sample, it refreshes every four seconds, or eight in eco mode. GPU utilisation still updates every tick. A snapshot uses its short startup interval.
 
 - **Processes** refresh every four seconds by default. CPU is measured between samples and can exceed 100% across cores. A dash indicates a missing baseline or a counter macOS restricts. The MEM column shows resident memory.

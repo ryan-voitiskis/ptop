@@ -1,5 +1,6 @@
-//! Read only the AppleSMC fan count and actual tachometers on Apple Silicon.
+//! Read the AppleSMC fan count, maximum speeds and actual tachometers.
 use super::{IOObjectRelease, IOServiceGetMatchingService, IOServiceMatching};
+use crate::FanSpeed;
 
 unsafe extern "C" {
     static mach_task_self_: u32;
@@ -35,6 +36,7 @@ const _: () = assert!(size_of::<Message>() == 80);
 pub(super) struct Fans {
     port: u32,
     count: u8,
+    max_rpm: [Option<u32>; 10],
 }
 
 fn tachometer(i: u8) -> [u8; 4] {
@@ -67,8 +69,12 @@ impl Fans {
                 return None;
             }
         }
-        let mut fans = Self { port, count: 0 };
-        // Validate key metadata once. Only the measured RPM needs polling.
+        let mut fans = Self {
+            port,
+            count: 0,
+            max_rpm: [None; 10],
+        };
+        // Cache each fan's hardware maximum once. Only actual RPM needs polling.
         fans.check(*b"FNum", *b"ui8 ", 1)?;
         fans.count = fans.read(*b"FNum", 1)?.data[0];
         if !(1..=10).contains(&fans.count) {
@@ -76,6 +82,10 @@ impl Fans {
         }
         for i in 0..fans.count {
             fans.check(tachometer(i), *b"flt ", 4)?;
+            let key = [b'F', b'0' + i, b'M', b'x'];
+            fans.max_rpm[i as usize] = fans
+                .check(key, *b"flt ", 4)
+                .and_then(|_| fans.read_rpm(key));
         }
         Some(fans)
     }
@@ -102,13 +112,16 @@ impl Fans {
             .then_some(reply)
     }
 
-    pub(super) fn sample(&self) -> Option<u32> {
+    fn read_rpm(&self, key: [u8; 4]) -> Option<u32> {
+        let reply = self.read(key, 4)?;
+        rpm(reply.data[..4].try_into().ok()?)
+    }
+
+    pub(super) fn sample(&self) -> Option<FanSpeed> {
         (0..self.count)
-            .filter_map(|i| {
-                let reply = self.read(tachometer(i), 4)?;
-                rpm(reply.data[..4].try_into().ok()?)
-            })
-            .max()
+            .filter_map(|i| Some((self.read_rpm(tachometer(i))?, self.max_rpm[i as usize])))
+            .max_by_key(|&(rpm, _)| rpm)
+            .map(|(rpm, max)| FanSpeed::new(rpm, max))
     }
 }
 

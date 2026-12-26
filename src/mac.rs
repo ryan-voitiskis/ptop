@@ -183,7 +183,7 @@ impl Sensors {
             objc2::rc::autoreleasepool(|_| NSProcessInfo::processInfo().thermalState().0);
         let mut t = Thermal {
             pressure: usize::try_from(pressure).unwrap_or(4).min(4),
-            fan_rpm: self.fans.as_ref().and_then(fans::Fans::sample),
+            fan: self.fans.as_ref().and_then(fans::Fans::sample),
             ..Thermal::default()
         };
         let mut sum = 0.;

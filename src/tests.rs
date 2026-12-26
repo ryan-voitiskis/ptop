@@ -10,7 +10,7 @@ pub fn fixture(pressure: usize) -> Data {
             hot: (hot > 0).then_some(hot),
             mean: (hot > 0).then_some(hot.saturating_sub(8)),
             battery: Some(35),
-            fan_rpm: Some(2450),
+            fan: Some(FanSpeed::new(2450, Some(4900))),
         },
         gpu_mhz: Some(1350),
         used: 17_300_000_000,
@@ -201,7 +201,7 @@ fn high_hotspot_is_independent_of_macos_pressure() {
                         .iter()
                         .all(|c| c.fg == state_colour)
                 );
-                assert!(rows.iter().any(|r| r.contains("Fan 2450 RPM")));
+                assert!(rows.iter().any(|r| r.contains("Fan 2450 RPM (50%)")));
                 assert!(rows.iter().any(|r| r.to_lowercase().contains("pressure")));
             }
         }
@@ -228,9 +228,46 @@ fn temperature_bands_never_change_the_pressure_report() {
 }
 
 #[test]
+fn fan_percent_uses_the_hardware_maximum() {
+    for (rpm, max_rpm, expected) in [
+        (2615, Some(4900), Some(53)),
+        (2500, Some(6550), Some(38)),
+        (4895, Some(4900), Some(100)),
+        (4950, Some(4900), Some(100)),
+        (0, Some(4900), Some(0)),
+        (2450, Some(0), None),
+        (2450, None, None),
+    ] {
+        assert_eq!(FanSpeed::new(rpm, max_rpm).percent, expected);
+    }
+}
+
+#[test]
+fn fan_percentage_is_optional_and_never_partially_drawn() {
+    let mut d = fixture(0);
+    for (width, max_rpm, expected) in [
+        (17, Some(4900), "Fan 2450 RPM"),
+        (18, Some(4900), "Fan 2450 RPM (50%)"),
+        (30, None, "Fan 2450 RPM"),
+        (30, Some(0), "Fan 2450 RPM"),
+    ] {
+        d.thermal.fan = Some(FanSpeed::new(2450, max_rpm));
+        let mut b = Buffer::empty(Rect::new(0, 0, width, 8));
+        ui::render(&mut b, &d, &View::default());
+        assert_eq!(lines(&b)[2].trim(), expected);
+        let snapshot = if max_rpm == Some(4900) {
+            "Fan 2450 RPM (50%)"
+        } else {
+            "Fan 2450 RPM"
+        };
+        assert!(ui::snapshot(&d).contains(&format!("  {snapshot}  Battery")));
+    }
+}
+
+#[test]
 fn clocks_and_fans_need_valid_samples() {
     let mut d = fixture(0);
-    d.thermal.fan_rpm = Some(0);
+    d.thermal.fan = Some(FanSpeed::new(0, Some(4900)));
     for design in 0..3 {
         let view = View {
             design,
@@ -239,13 +276,13 @@ fn clocks_and_fans_need_valid_samples() {
         let mut b = Buffer::empty(Rect::new(0, 0, 137, 52));
         ui::render(&mut b, &d, &view);
         let text = lines(&b).join(" ");
-        for key in ["1350 MHz", "Fan 0 RPM"] {
+        for key in ["1350 MHz", "Fan 0 RPM (0%)"] {
             assert!(text.contains(key), "{key} missing in {design}");
             assert!(ui::snapshot(&d).contains(key));
         }
     }
     d.gpu_mhz = None;
-    d.thermal.fan_rpm = None;
+    d.thermal.fan = None;
     let mut b = Buffer::empty(Rect::new(0, 0, 137, 52));
     ui::render(&mut b, &d, &View::default());
     for text in [lines(&b).join(" "), ui::snapshot(&d)] {
@@ -256,20 +293,33 @@ fn clocks_and_fans_need_valid_samples() {
 #[test]
 fn narrow_and_wide_panels_keep_all_temperature_labels() {
     let mut d = fixture(3);
-    d.thermal.fan_rpm = Some(12_345);
+    d.thermal.fan = Some(FanSpeed::new(12_345, Some(12_345)));
     for design in 0..3 {
         let view = View {
             design,
             ..View::default()
         };
         for width in [
-            25, 26, 30, 31, 35, 36, 42, 48, 75, 76, 80, 98, 102, 103, 104, 105, 110, 112, 137,
+            25, 26, 30, 31, 35, 36, 42, 48, 49, 50, 51, 52, 53, 54, 75, 76, 80, 98, 102, 103, 104,
+            105, 110, 112, 117, 118, 137,
         ] {
             let mut b = Buffer::empty(Rect::new(0, 0, width, 36));
             ui::render(&mut b, &d, &view);
             let text = lines(&b).join(" ");
-            for key in ["VERY HOT", "● CRITICAL", "Fan 12345 RPM"] {
+            for key in ["VERY HOT", "● CRITICAL", "Fan 12345 RPM (100%)"] {
                 assert!(text.contains(key), "{key} at {width} in {design}");
+            }
+            if (36..76).contains(&width) {
+                let (title, min_width) = if design == 2 {
+                    ("hotspot history", 53)
+                } else {
+                    ("chip hotspot", 50)
+                };
+                assert_eq!(
+                    text.contains(title),
+                    width >= min_width,
+                    "{width} in {design}"
+                );
             }
         }
     }

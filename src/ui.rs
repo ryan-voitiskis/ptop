@@ -1,4 +1,4 @@
-use super::{Data, Point, Thermal, View};
+use super::{Data, FanSpeed, Point, Thermal, View};
 use ratatui::{
     buffer::Buffer,
     layout::{Margin, Rect},
@@ -53,6 +53,15 @@ fn temp(v: Option<u8>) -> String {
 }
 fn pct(v: Option<u8>) -> String {
     v.map_or_else(|| "—".into(), |n| format!("{n}%"))
+}
+impl std::fmt::Display for FanSpeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Fan {} RPM", self.rpm)?;
+        if let Some(percent) = self.percent {
+            write!(f, " ({percent}%)")?;
+        }
+        Ok(())
+    }
 }
 // Leave a gap before the next column. Even short labels identify averages.
 fn gpu_line(load: Option<u8>, mhz: Option<u32>, width: u16) -> String {
@@ -401,16 +410,25 @@ fn large_temps(b: &mut Buffer, a: Rect, t: &Thermal) {
 
 fn temps(b: &mut Buffer, r: Rect, d: &Data, m: usize) {
     let t = &d.thermal;
-    let title = if t.fan_rpm.is_some() && r.width < 47 {
-        "temps"
-    } else if m == 2 {
+    let title = if m == 2 {
         "temps  ·  hotspot history"
     } else {
         "temps  ·  chip hotspot"
     };
+    // Reserve the widest reading so the title stays put as the fan speeds up.
+    let fan_width = match t.fan {
+        Some(fan) if fan.percent.is_some() => " Fan 20000 RPM (100%) ".len(),
+        Some(_) => " Fan 20000 RPM ".len(),
+        None => 0,
+    };
+    let title = if title.chars().count() + fan_width + 6 > usize::from(r.width) {
+        "temps"
+    } else {
+        title
+    };
     let a = panel(b, r, title, if m == 0 { LILAC } else { MINT }, m);
-    if let Some(rpm) = t.fan_rpm {
-        let fan = format!(" Fan {rpm} RPM ");
+    if let Some(fan) = t.fan {
+        let fan = format!(" {fan} ");
         b.set_string(r.right() - 2 - fan.len() as u16, r.y, fan, BLUE);
     }
     let next = if m != 2 && a.width >= 42 && a.height >= 6 {
@@ -755,8 +773,12 @@ pub(super) fn render(b: &mut Buffer, d: &Data, v: &View) {
     let p = d.history.back().copied().unwrap_or_default();
     if area.width < 36 || area.height < 16 {
         compact_temps(b, area, &d.thermal);
-        if let Some(rpm) = d.thermal.fan_rpm {
-            row(b, area, 2, format!("Fan {rpm} RPM"), DIM);
+        if let Some(fan) = d.thermal.fan {
+            let mut label = fan.to_string();
+            if label.len() > usize::from(area.width) {
+                label = format!("Fan {} RPM", fan.rpm);
+            }
+            row(b, area, 2, label, DIM);
         }
         let cpu = format!("CPU {}%   ", p.cpu);
         let gpu = gpu_line(
@@ -871,9 +893,7 @@ pub(super) fn snapshot(d: &Data) -> String {
     let t = &d.thermal;
     let (state, detail, _) = PRESSURE[t.pressure];
     let (band, _) = heat(t.hot);
-    let fan = t
-        .fan_rpm
-        .map_or_else(String::new, |rpm| format!("  Fan {rpm} RPM"));
+    let fan = t.fan.map_or_else(String::new, |fan| format!("  {fan}"));
     let gpu = gpu_line(p.gpu, d.gpu_mhz, u16::MAX);
     let suffix = if band.is_empty() { "" } else { " " };
     format!(
