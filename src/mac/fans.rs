@@ -35,8 +35,12 @@ const _: () = assert!(size_of::<Message>() == 80);
 
 pub(super) struct Fans {
     port: u32,
-    count: u8,
-    max_rpm: [Option<u32>; 10],
+    probes: Vec<Probe>,
+}
+
+struct Probe {
+    key: [u8; 4],
+    max_rpm: Option<u32>,
 }
 
 fn tachometer(i: u8) -> [u8; 4] {
@@ -48,6 +52,14 @@ fn rpm(bytes: [u8; 4]) -> Option<u32> {
     (0.0..=20_000.0)
         .contains(&speed)
         .then(|| speed.round() as u32)
+}
+
+fn fastest(probes: &[Probe], read: impl Fn([u8; 4]) -> Option<u32>) -> Option<FanSpeed> {
+    probes
+        .iter()
+        .filter_map(|p| Some((read(p.key)?, p.max_rpm)))
+        .max_by_key(|(rpm, max)| (*rpm, max.is_some()))
+        .map(|(rpm, max)| FanSpeed::new(rpm, max))
 }
 
 impl Fans {
@@ -71,23 +83,27 @@ impl Fans {
         }
         let mut fans = Self {
             port,
-            count: 0,
-            max_rpm: [None; 10],
+            probes: Vec::new(),
         };
         // Cache each fan's hardware maximum once. Only actual RPM needs polling.
         fans.check(*b"FNum", *b"ui8 ", 1)?;
-        fans.count = fans.read(*b"FNum", 1)?.data[0];
-        if !(1..=10).contains(&fans.count) {
+        let count = fans.read(*b"FNum", 1)?.data[0];
+        if !(1..=10).contains(&count) {
             return None;
         }
-        for i in 0..fans.count {
-            fans.check(tachometer(i), *b"flt ", 4)?;
-            let key = [b'F', b'0' + i, b'M', b'x'];
-            fans.max_rpm[i as usize] = fans
-                .check(key, *b"flt ", 4)
-                .and_then(|_| fans.read_rpm(key));
+        for i in 0..count {
+            let key = tachometer(i);
+            if fans.check(key, *b"flt ", 4).is_none() {
+                continue;
+            }
+            let limit = [b'F', b'0' + i, b'M', b'x'];
+            let max_rpm = fans
+                .check(limit, *b"flt ", 4)
+                .and_then(|_| fans.read_rpm(limit))
+                .filter(|&rpm| rpm > 0);
+            fans.probes.push(Probe { key, max_rpm });
         }
-        Some(fans)
+        (!fans.probes.is_empty()).then_some(fans)
     }
 
     fn check(&self, key: [u8; 4], kind: [u8; 4], len: u32) -> Option<()> {
@@ -118,10 +134,7 @@ impl Fans {
     }
 
     pub(super) fn sample(&self) -> Option<FanSpeed> {
-        (0..self.count)
-            .filter_map(|i| Some((self.read_rpm(tachometer(i))?, self.max_rpm[i as usize])))
-            .max_by_key(|&(rpm, _)| rpm)
-            .map(|(rpm, max)| FanSpeed::new(rpm, max))
+        fastest(&self.probes, |key| self.read_rpm(key))
     }
 }
 
@@ -132,6 +145,36 @@ impl Drop for Fans {
             IOServiceClose(self.port);
         }
     }
+}
+
+#[test]
+fn fastest_fan_keeps_its_own_limit_even_when_another_fan_is_missing() {
+    let mut probes = [
+        Probe {
+            key: *b"F0Ac",
+            max_rpm: Some(3000),
+        },
+        Probe {
+            key: *b"F2Ac",
+            max_rpm: Some(5000),
+        },
+    ];
+    let sample = |a, b| fastest(&probes, |key| if key == *b"F0Ac" { a } else { b });
+    let fan = sample(Some(2700), Some(3000)).unwrap();
+    assert_eq!((fan.rpm, fan.percent), (3000, Some(60)));
+    assert_eq!(sample(None, Some(2500)).unwrap().percent, Some(50));
+    assert_eq!(sample(Some(1500), None).unwrap().percent, Some(50));
+    assert!(sample(None, None).is_none());
+    probes[1].max_rpm = None;
+    let fan = fastest(&probes, |key| {
+        if key == *b"F0Ac" {
+            Some(2000)
+        } else {
+            Some(3000)
+        }
+    })
+    .unwrap();
+    assert_eq!((fan.rpm, fan.percent), (3000, None));
 }
 
 #[test]
