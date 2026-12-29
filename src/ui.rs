@@ -1,4 +1,5 @@
-use super::{Data, FanSpeed, Point, Thermal, View};
+use super::{Data, FanSpeed, Graph, Point, Thermal, View};
+mod processor;
 use ratatui::{
     buffer::Buffer,
     layout::{Margin, Rect},
@@ -141,6 +142,24 @@ fn bar(b: &mut Buffer, r: Rect, n: u8, color: Color) {
             .set_fg(if remaining > 0 { color } else { LINE });
     }
 }
+struct Plot {
+    ink: Color,
+    trace: bool,
+    inverted: bool,
+    shade: Option<Color>,
+}
+
+impl Plot {
+    fn new(ink: Color, design: usize) -> Self {
+        Self {
+            ink,
+            trace: design != 0,
+            inverted: false,
+            shade: None,
+        }
+    }
+}
+
 // Two samples per Braille cell. Empty history is left blank.
 fn graph(
     b: &mut Buffer,
@@ -148,12 +167,12 @@ fn graph(
     d: &Data,
     val: impl Fn(&Point) -> Option<u64>,
     max: u64,
-    color: Color,
-    mode: usize,
+    plot: Plot,
 ) {
     if r.is_empty() {
         return;
     }
+    let color = plot.ink;
     // Give gaps the trace's foreground. Clearing a dot over SSH then needs
     // just a space instead of resetting and resending the RGB colour.
     let used = (d.history.len() + usize::from(d.half_cell))
@@ -171,7 +190,7 @@ fn graph(
             }
         }
     }
-    let lower = if mode == 0 && r.height >= 4 {
+    let lower = if !plot.trace && r.height >= 4 {
         match color {
             LILAC => BLUE,
             BLUE | ROSE => LILAC,
@@ -191,17 +210,20 @@ fn graph(
         };
         let top =
             (v.min(max) as f64 / max.max(1) as f64 * (4 * r.height - 1) as f64).round() as u16;
-        let start = if mode == 0 {
-            0
-        } else {
+        let start = if plot.trace {
             previous.unwrap_or(top)
+        } else {
+            0
         };
         previous = Some(top);
         start.min(top)..start.max(top) + 1
     };
-    // Prefix masks for the lowest 0..4 dots in each half of a Braille cell.
-    const LEFT: [u32; 5] = [0, 64, 68, 70, 71];
-    const RIGHT: [u32; 5] = [0, 128, 160, 176, 184];
+    // Reflect both the row order and the four dots inside each cell.
+    let (left_mask, right_mask) = if plot.inverted {
+        ([0, 1, 3, 7, 71], [0, 8, 24, 56, 184])
+    } else {
+        ([0, 64, 68, 70, 71], [0, 128, 160, 176, 184])
+    };
     for col in 0..used {
         let right = if col == 0 && d.half_cell {
             0..0
@@ -218,112 +240,32 @@ fn graph(
         };
         let x = r.right() - 1 - col;
         // Compose both halves at once, leaving grid lines and gaps intact.
-        for line in bottom / 4..left.end.max(right.end).div_ceil(4) {
+        let rows = left.end.max(right.end).div_ceil(4);
+        for line in bottom / 4..rows {
             let base = line * 4;
             let n = |h: u16| usize::from(h.saturating_sub(base).min(4));
-            let bits = LEFT[n(left.end)]
-                ^ LEFT[n(left.start)]
-                ^ RIGHT[n(right.end)]
-                ^ RIGHT[n(right.start)];
+            let bits = left_mask[n(left.end)]
+                ^ left_mask[n(left.start)]
+                ^ right_mask[n(right.end)]
+                ^ right_mask[n(right.start)];
             // In filled charts the left sample sets the colour when present.
             let top = if left.end > base { left.end } else { right.end };
-            let fg = if top.min(base + 4) <= r.height * 2 {
+            let fg = if let Some(shade) = plot.shade {
+                if line + 1 == rows { color } else { shade }
+            } else if top.min(base + 4) <= r.height * 2 {
                 lower
             } else {
                 color
             };
-            b[(x, r.bottom() - 1 - line)]
+            let y = if plot.inverted {
+                r.y + line
+            } else {
+                r.bottom() - 1 - line
+            };
+            b[(x, y)]
                 .set_char(char::from_u32(0x2800 + bits).unwrap())
                 .set_fg(fg);
         }
-    }
-}
-fn cpu(b: &mut Buffer, r: Rect, d: &Data, v: &View, p: Point) {
-    let m = v.design;
-    let cpu = if m == 0 { LILAC } else { MINT };
-    let gpu = if m == 2 { GOLD } else { BLUE };
-    let title = format!("ptop  ·  {}  ·  {} cores", d.model, d.cores.len());
-    let a = panel(b, r, &title, cpu, m);
-    // Keep every core visible on short terminals. At nine cells, omit the meter.
-    let columns = (d.cores.len() as u16).div_ceil(a.height).max(2);
-    let show_cores = m != 2 && !d.cores.is_empty() && columns <= (a.width - 18) / 9;
-    let (chart, cores) = a.split_at_x(if show_cores {
-        let preferred = (u32::from(a.width) * 55 / 100) as u16;
-        preferred.min(a.width.saturating_sub(columns * 13).max(18))
-    } else {
-        a.width
-    });
-    let (c, g) = if m == 0 {
-        chart.split_at_y(chart.height / 2)
-    } else {
-        chart.split_at_x(chart.width / 2)
-    };
-    for (area, label, value, color, is_cpu) in [
-        (c, "CPU", Some(p.cpu), cpu, true),
-        (g, "GPU", p.gpu, gpu, false),
-    ] {
-        row(b, area, 0, format!("{label} {:>4}", pct(value)), color);
-        let mut end = area.width.saturating_sub(2);
-        if !is_cpu
-            && area.width >= 20
-            && let Some(mhz) = d.gpu_mhz
-        {
-            let clock = if area.width >= 24 {
-                format!("avg {mhz:4} MHz")
-            } else {
-                format!("~{mhz:4}MHz")
-            };
-            end -= clock.len() as u16;
-            row(b, area.split_at_x(end).1, 0, clock, INK);
-            end -= 2;
-        }
-        if end >= 15
-            && let Some(n) = value
-        {
-            let (_, mut meter) = area.split_at_x(10);
-            meter.width = end - 10;
-            bar(b, meter, n, color);
-        }
-        if value.is_some() {
-            let (_, mut plot) = area.split_at_y(1);
-            plot.width = plot.width.saturating_sub(2);
-            graph(
-                b,
-                plot,
-                d,
-                |p| {
-                    if is_cpu {
-                        Some(p.cpu as u64)
-                    } else {
-                        p.gpu.map(u64::from)
-                    }
-                },
-                100,
-                color,
-                m,
-            );
-        }
-    }
-    if !show_cores {
-        return;
-    }
-    let n = (d.cores.len() as u16).div_ceil(columns);
-    let stride = (cores.height / n).clamp(1, 2);
-    let offset = cores.height.saturating_sub(n * stride) / 2;
-    let width = cores.width / columns;
-    for (i, &usage) in d.cores.iter().enumerate() {
-        let i = i as u16;
-        let rect = Rect::new(
-            cores.x + width * (i % columns),
-            cores.y + offset + stride * (i / columns),
-            width,
-            1,
-        );
-        row(b, rect, 0, format!("C{i:<2}"), DIM);
-        let (_, line) = rect.split_at_x(if width == 9 { 3 } else { 4 });
-        let (meter, num) = line.split_at_x(line.width.saturating_sub(6));
-        bar(b, meter, usage, if m == 0 { GREEN } else { cpu });
-        row(b, num, 0, format!("{usage:>4}%"), INK);
     }
 }
 fn compact_temps(b: &mut Buffer, r: Rect, t: &Thermal) {
@@ -480,8 +422,7 @@ fn temps(b: &mut Buffer, r: Rect, d: &Data, m: usize) {
                 d,
                 |p| p.hot.map(|v| v.saturating_sub(low) as u64),
                 (high - low) as u64,
-                GOLD,
-                m,
+                Plot::new(GOLD, m),
             );
             return;
         }
@@ -491,8 +432,7 @@ fn temps(b: &mut Buffer, r: Rect, d: &Data, m: usize) {
             d,
             |p| p.hot.map(u64::from),
             120,
-            if m == 0 { ROSE } else { MINT },
-            m,
+            Plot::new(if m == 0 { ROSE } else { MINT }, m),
         );
     }
 }
@@ -514,7 +454,7 @@ fn lower(b: &mut Buffer, r: Rect, d: &Data, m: usize, p: Point) {
         );
         plot.height -= 1;
     }
-    graph(b, plot, d, |p| Some(p.mem as u64), 100, mem, m);
+    graph(b, plot, d, |p| Some(p.mem as u64), 100, Plot::new(mem, m));
     row(b, a, a.height - 1, format!("Swap {}", gib(d.swap)), DIM);
     let a = panel(b, right, "net  ·  en*", network, m);
     let (down, up) = a.split_at_y(a.height / 2);
@@ -537,7 +477,7 @@ fn lower(b: &mut Buffer, r: Rect, d: &Data, m: usize, p: Point) {
         let (_, plot) = area.split_at_y(1);
         let val = |p: &Point| if rx { p.down } else { p.up };
         let peak = d.visible(plot.width).filter_map(val).max().unwrap_or(1);
-        graph(b, plot, d, val, peak, col, m);
+        graph(b, plot, d, val, peak, Plot::new(col, m));
     }
 }
 fn tasks(b: &mut Buffer, r: Rect, d: &Data, v: &View) {
@@ -646,17 +586,20 @@ fn tasks(b: &mut Buffer, r: Rect, d: &Data, v: &View) {
     }
 }
 
-fn top_height(body_height: u16, m: usize) -> u16 {
-    match m {
-        1 => 7,
-        2 => 8,
-        _ => (body_height / 3).clamp(8, 15),
+fn top_height(body_height: u16, v: &View) -> u16 {
+    match (v.graph, v.design) {
+        (Graph::Heatmap, _) => (body_height.saturating_mul(2) / 5).clamp(9, 19),
+        (Graph::Mirror, 1) => 9,
+        (_, 1) => 7,
+        (_, 2) => 8,
+        (Graph::Mirror, _) => (body_height / 3).clamp(10, 15),
+        (Graph::Crest, _) => (body_height / 3).clamp(8, 15),
     }
 }
 pub(super) fn task_rows(area: Rect, v: &View) -> usize {
     let h = area.height.saturating_sub(1);
     usize::from(
-        h.saturating_sub(top_height(h, v.design) + if v.design == 1 { 2 } else { 3 })
+        h.saturating_sub(top_height(h, v) + if v.design == 1 { 2 } else { 3 })
             .max(1),
     )
 }
@@ -669,6 +612,14 @@ fn shortcuts(b: &mut Buffer) {
     Clear.render(r, b);
     let a = panel(b, r, "ptop  ·  shortcuts", LILAC, 0);
     for (i, (key, label)) in [
+        (
+            "g",
+            if a.width >= 48 {
+                "Mirror / Dracula crest / Core heatmap"
+            } else {
+                "Cycle graphs"
+            },
+        ),
         ("t", "Cycle Dracula / Quiet / Scope"),
         ("e", "Toggle 2-second eco mode"),
         ("space", "Pause or resume sampling"),
@@ -680,8 +631,7 @@ fn shortcuts(b: &mut Buffer) {
         ("↑ ↓", "Scroll processes"),
         ("PgUp PgDn", "Move one page"),
         ("home end", "First or last page"),
-        ("q", "Quit"),
-        ("?", "Close help"),
+        ("q / ?", "Quit / close help"),
     ]
     .iter()
     .enumerate()
@@ -741,11 +691,15 @@ fn footer(b: &mut Buffer, r: Rect, v: &View) {
             "? help   q quit"
         }
     } else if v.hide_tasks {
-        "t theme   e eco   p tasks   space pause   ? help   q quit"
-    } else if r.width >= 100 {
-        "t theme   e eco   / filter   s sort   p tasks   space pause   ? help   q quit"
+        if r.width >= 90 {
+            "g graph   t theme   e eco   p tasks   space pause   ? help   q quit"
+        } else {
+            "g graph   t theme   p tasks   ? help   q quit"
+        }
+    } else if r.width >= 110 {
+        "g graph   t theme   e eco   / filter   s sort   p tasks   space pause   ? help   q quit"
     } else {
-        "t theme   / filter   s sort   ? help   q quit"
+        "g graph   t theme   / filter   s sort   ? help   q quit"
     };
     row(
         b,
@@ -840,9 +794,9 @@ pub(super) fn render(b: &mut Buffer, d: &Data, v: &View) {
         }
         return;
     }
-    let top = top_height(body.height, m);
+    let top = top_height(body.height, v);
     let (processor, rest) = body.split_at_y(top);
-    cpu(b, processor, d, v, p);
+    processor::draw(b, processor, d, v, p);
     let (stack, proc) = rest.split_at_x(if v.hide_tasks {
         rest.width
     } else {
@@ -931,7 +885,14 @@ mod render_tests {
         let area = Rect::new(0, 0, 2, 1);
         let draw = |data: &Data| {
             let mut b = Buffer::empty(area);
-            graph(&mut b, area, data, |p| Some(p.cpu.into()), 100, GREEN, 0);
+            graph(
+                &mut b,
+                area,
+                data,
+                |p| Some(p.cpu.into()),
+                100,
+                Plot::new(GREEN, 0),
+            );
             b
         };
         let high = Point {
@@ -963,7 +924,7 @@ mod render_tests {
         let area = Rect::new(0, 0, 2, 2);
         for mode in [1, 2] {
             let mut b = Buffer::with_lines(["┄┄", "┄┄"]);
-            graph(&mut b, area, &d, |p| p.down, 7, MINT, mode);
+            graph(&mut b, area, &d, |p| p.down, 7, Plot::new(MINT, mode));
             assert_eq!(b[(0, 0)].symbol(), "┄");
             assert_eq!(b[(0, 1)].symbol(), "⡀");
             assert_eq!(b[(1, 0)].symbol(), "⡇");
@@ -980,9 +941,94 @@ mod render_tests {
         }));
         let area = Rect::new(0, 0, 2, 5);
         let mut b = Buffer::empty(area);
-        graph(&mut b, area, &d, |p| Some(p.cpu as u64), 19, LILAC, 0);
+        graph(
+            &mut b,
+            area,
+            &d,
+            |p| Some(p.cpu as u64),
+            19,
+            Plot::new(LILAC, 0),
+        );
         assert_eq!(b[(0, 2)].fg, BLUE);
         assert_eq!(b[(1, 2)].fg, LILAC);
         assert_eq!(b[(1, 3)].symbol(), "⣿");
+    }
+
+    #[test]
+    fn mirrored_gpu_reflects_rows_and_both_dot_columns_without_filling_gaps() {
+        let mut d = Data::default();
+        for gpu in [Some(0), Some(1), None, None, Some(5), Some(7)] {
+            d.record(Point {
+                gpu,
+                ..Point::default()
+            });
+        }
+        let area = Rect::new(0, 0, 3, 2);
+        let mut b = Buffer::empty(area);
+        let mut plot = Plot::new(BLUE, 0);
+        plot.inverted = true;
+        graph(&mut b, area, &d, |p| p.gpu.map(u64::from), 7, plot);
+        assert_eq!(b[(0, 0)].symbol(), "⠙");
+        assert_eq!(b[(0, 1)].symbol(), " ");
+        assert_eq!(b[(1, 0)].symbol(), " ");
+        assert_eq!(b[(1, 1)].symbol(), " ");
+        assert_eq!(b[(2, 0)].symbol(), "⣿");
+        assert_eq!(b[(2, 1)].symbol(), "⢻");
+    }
+
+    #[test]
+    fn wide_processor_plots_fill_only_with_real_readings() {
+        let mut d = Data {
+            cores: vec![80; 10],
+            ..Data::default()
+        };
+        let area = Rect::new(0, 0, 273, 15);
+        d.keep_width(area.width);
+        let p = Point {
+            cpu: 100,
+            gpu: Some(100),
+            ..Point::default()
+        };
+        for i in 1..=550u16 {
+            d.record(p);
+            if !matches!(i, 1 | 240 | 549 | 550) {
+                continue;
+            }
+            for (graph, x, width, gpu_y) in [
+                (Graph::Mirror, 2, 269, 10),
+                (Graph::Crest, 2, 164, 13),
+                (Graph::Heatmap, 6, 261, 13),
+            ] {
+                let mut b = Buffer::empty(area);
+                processor::draw(
+                    &mut b,
+                    area,
+                    &d,
+                    &View {
+                        graph,
+                        ..View::default()
+                    },
+                    p,
+                );
+                let end = x + width;
+                let start = end - i.div_ceil(2).min(width);
+                for col in x..end {
+                    let symbol = if col < start {
+                        " "
+                    } else if d.half_cell && col == end - 1 {
+                        "⡇"
+                    } else {
+                        "⣿"
+                    };
+                    let cpu = if graph == Graph::Heatmap && col >= start {
+                        "▇"
+                    } else {
+                        symbol
+                    };
+                    assert_eq!(b[(col, 2)].symbol(), cpu, "{graph:?} at {i}");
+                    assert_eq!(b[(col, gpu_y)].symbol(), symbol, "{graph:?} at {i}");
+                }
+            }
+        }
     }
 }

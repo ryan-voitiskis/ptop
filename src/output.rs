@@ -34,6 +34,23 @@ fn colour(cell: &Cell) -> u32 {
     }
 }
 
+// Only fast-path single glyphs. A process name can include a variation
+// selector, combining marks or a wide character, even next to a chart.
+fn width(cell: &Cell) -> usize {
+    let text = cell.symbol();
+    match text.len() {
+        1 if matches!(text.as_bytes()[0], b' '..=b'~') => 1,
+        3 if matches!(
+            text.chars().next(),
+            Some('\u{2500}'..='\u{259f}' | '\u{2800}'..='\u{28ff}')
+        ) =>
+        {
+            1
+        } // Box drawing, block elements and Braille.
+        _ => usize::from(cell.cell_width()),
+    }
+}
+
 fn pack(cell: &Cell) -> u64 {
     let symbol = match *cell.symbol().as_bytes() {
         [a] => [a, 0, 0, 0],
@@ -83,7 +100,10 @@ impl<B: Backend> Screen<B> {
             (x, y, &self.frame.content[i])
         });
         self.terminal.backend_mut().draw(changes)?;
-        self.frame.reset();
+        // compare already cleared every cell the backend didn't need.
+        for &change in &self.changes {
+            self.frame.content[change as u32 as usize].reset();
+        }
         self.terminal.hide_cursor()?;
         self.terminal.backend_mut().flush()?;
         Ok(area)
@@ -92,19 +112,28 @@ impl<B: Backend> Screen<B> {
     fn compare(&mut self) {
         self.changes.clear();
         let mut narrow = true;
-        let mut cells = self.frame.content.iter().zip(&mut self.shown).enumerate();
+        let mut cells = self
+            .frame
+            .content
+            .iter_mut()
+            .zip(&mut self.shown)
+            .enumerate();
         while let Some((i, (cell, shown))) = cells.next() {
             let packed = pack(cell);
             if packed == *shown {
+                // Reset in place while the cell is hot, avoiding a second grid scan.
+                cell.reset();
                 continue;
             }
-            let width = usize::from(cell.cell_width());
+            let width = width(cell);
             let packed = if width > 1 { packed | WIDE } else { packed };
             let changed = packed != *shown;
             *shown = packed;
             if changed {
                 self.changes.push(u64::from(colour(cell)) << 32 | i as u64);
                 narrow &= width == 1;
+            } else {
+                cell.reset();
             }
             // Skip the cells that a wide character covers. Some terminals leave old
             // text beside emoji with this selector, so erase it as Ratatui does.
@@ -113,6 +142,8 @@ impl<B: Backend> Screen<B> {
                 let packed = pack(cell);
                 if emoji && *shown as u32 != packed as u32 {
                     self.changes.push(i as u64);
+                } else {
+                    cell.reset();
                 }
                 *shown = packed;
             }
@@ -128,7 +159,7 @@ impl<B: Backend> Screen<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Data, Point, View, tests::fixture, ui};
+    use crate::{Data, Graph, Point, View, tests::fixture, ui};
     use ratatui::{
         backend::{ClearType, WindowSize},
         layout::{Position, Size},
@@ -225,6 +256,7 @@ mod tests {
 
         fn draw(&mut self, render: impl Fn(&mut Buffer)) {
             self.screen.draw(&render).unwrap();
+            assert!(self.screen.frame.content.iter().all(|c| *c == Cell::EMPTY));
             self.terminal.draw(|f| render(f.buffer_mut())).unwrap();
             let [ours, mut theirs] = self.take_calls();
             // Terminal clears twice when the width shrinks.
@@ -255,6 +287,18 @@ mod tests {
     }
 
     #[test]
+    fn chart_widths_agree_with_ratatui() {
+        let mut cell = Cell::EMPTY;
+        for c in (' '..='~')
+            .chain('\u{2500}'..='\u{259f}')
+            .chain('\u{2800}'..='\u{28ff}')
+        {
+            cell.set_char(c);
+            assert_eq!(width(&cell), usize::from(cell.cell_width()), "{c}");
+        }
+    }
+
+    #[test]
     fn views_send_what_ratatui_would() {
         let mut pair = Pair::new(0, 0);
         let views = (0..3).flat_map(|design| {
@@ -268,6 +312,8 @@ mod tests {
             };
             [
                 view(|_| {}),
+                view(|v| v.graph = Graph::Crest),
+                view(|v| v.graph = Graph::Heatmap),
                 view(|v| v.hide_tasks = true),
                 view(|v| v.scroll = 5),
                 view(|v| v.paused = true),

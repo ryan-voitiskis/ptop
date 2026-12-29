@@ -26,7 +26,7 @@ pub fn fixture(pressure: usize) -> Data {
         let noise = ((seed >> 24) as f64 / 255.0) - 0.5;
         let cpu =
             (48. + (x * 0.16).sin() * 24. + (x * 0.34).cos() * 11. + noise * 28.).clamp(0., 100.);
-        d.history.push_back(Point {
+        d.record(Point {
             cpu: cpu as u8,
             gpu: Some((43. + (x * 0.105).cos() * 31. + noise * 20.) as u8),
             hot: Some((hot as f64 - 7. + (x * 0.09).sin() * 9. + noise * 5.) as u8),
@@ -111,6 +111,90 @@ fn visible_history_tracks_half_cells_past_capacity_and_after_restart() {
     d.record(Point::default());
     assert!(d.half_cell);
     assert_eq!(d.visible(1).count(), 1);
+}
+
+#[test]
+fn wide_history_survives_shrinking_and_keeps_heatmap_in_phase() {
+    let mut d = Data {
+        cores: vec![10, 20],
+        ..Data::default()
+    };
+    d.keep_width(273);
+    for i in 0..560 {
+        if i == 300 {
+            d.keep_width(76);
+        }
+        d.cores[0] = if i % 2 == 0 { 10 } else { 80 };
+        d.record(Point::default());
+    }
+    d.keep_width(273);
+    assert_eq!(d.visible(273).count(), 546);
+    assert_eq!(d.history.len(), 546);
+    assert_eq!(d.core_history[0].len(), 273);
+    assert!(d.core_history[0].iter().all(|&v| v == 45));
+    assert!(d.core_history[1].iter().all(|&v| v == 20));
+    d.record(Point::default());
+    assert_eq!(d.visible(273).count(), 545);
+    assert_eq!(d.core_history[0].len(), 273);
+    assert_eq!(d.core_history[0].back(), Some(&80));
+    d.history.clear();
+    d.record(Point::default());
+    assert_eq!(d.core_history[0].len(), 1);
+    assert!(d.half_cell);
+}
+
+#[test]
+fn mirror_ticks_follow_the_recorded_interval_while_paused() {
+    let mut d = fixture(0);
+    let mut v = View {
+        paused: true,
+        ..View::default()
+    };
+    let ticks = |d: &Data, v: &View| {
+        let mut b = Buffer::empty(Rect::new(0, 0, 273, 72));
+        ui::render(&mut b, d, v);
+        let rows = lines(&b);
+        let axis = rows.iter().find(|s| s.contains('┼')).unwrap();
+        axis.chars()
+            .rev()
+            .skip(2)
+            .enumerate()
+            .filter_map(|(age, c)| (c == '┼').then_some(age))
+            .collect::<Vec<_>>()
+    };
+    let normal = ticks(&d, &v);
+    assert_eq!(normal, (0..269).step_by(30).collect::<Vec<_>>());
+    v.eco = true;
+    assert_eq!(ticks(&d, &v), normal);
+    d.history_eco = true;
+    assert_eq!(ticks(&d, &v), (0..269).step_by(15).collect::<Vec<_>>());
+}
+
+#[test]
+fn graphs_cycle_independently_of_the_theme_and_filter() {
+    let mut d = fixture(0);
+    let mut v = View::default();
+    let send = |v: &mut View, d: &mut Data, ch| {
+        assert!(!v.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), d, 8));
+    };
+    assert_eq!(v.graph, Graph::Mirror);
+    send(&mut v, &mut d, ' ');
+    for graph in [Graph::Crest, Graph::Heatmap, Graph::Mirror] {
+        send(&mut v, &mut d, 'g');
+        assert_eq!(v.design, 0);
+        assert_eq!(v.graph, graph);
+        let mut b = Buffer::empty(Rect::new(0, 0, 76, 22));
+        ui::render(&mut b, &d, &v);
+        let rows = lines(&b);
+        assert!(rows[0].contains(graph.name()));
+        assert!(rows[21].contains("g graph") && rows[21].contains("PAUSED"));
+    }
+    for ch in "t/g".chars() {
+        send(&mut v, &mut d, ch);
+    }
+    assert_eq!(v.filter, "g");
+    assert_eq!(v.design, 1);
+    assert_eq!(v.graph, Graph::Mirror);
 }
 
 #[test]
@@ -374,6 +458,7 @@ fn help_explains_the_hotspot_scale() {
     );
     let text = lines(&b).join(" ");
     for phrase in [
+        "Mirror / Dracula crest / Core heatmap",
         "<70 COOL",
         "70–89 WARM",
         "90–99 HOT",
@@ -509,10 +594,11 @@ fn control_keys_do_not_trigger_plain_shortcuts_or_enter_filter_text() {
     let mut d = fixture(0);
     let mut v = View::default();
     let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
-    for c in ['s', 'q', 'p'] {
+    for c in ['s', 'q', 'p', 'g'] {
         assert!(!v.key(ctrl(c), &mut d, 8));
     }
     assert!(!v.sort_mem && !v.hide_tasks);
+    assert_eq!(v.graph, Graph::Mirror);
     v.editing = true;
     v.filter = "nodé".into();
     assert!(!v.key(ctrl('h'), &mut d, 8));
@@ -559,23 +645,33 @@ fn keyboard_filter_scroll_and_pause() {
 
 #[test]
 fn short_windows_show_every_core() {
-    for design in [0, 1] {
-        for count in [10, 14, 16, 24, 32] {
-            let mut d = fixture(0);
-            d.cores = vec![100; count];
-            let mut b = Buffer::empty(Rect::new(0, 0, 76, 22));
-            ui::render(
-                &mut b,
-                &d,
-                &View {
-                    design,
-                    ..View::default()
-                },
-            );
-            let text = lines(&b).join("\n");
-            assert_eq!(text.matches("100%").count(), count, "{text}");
-            assert!(text.contains(&format!("C{}", count - 1)));
-            assert!(!text.contains("%C"));
+    for graph in [Graph::Mirror, Graph::Crest, Graph::Heatmap] {
+        for design in [0, 1] {
+            for count in [10, 14, 16, 24, 32] {
+                let mut d = Data {
+                    cores: vec![100; count],
+                    ..Data::default()
+                };
+                d.record(Point::default());
+                let mut b = Buffer::empty(Rect::new(0, 0, 76, 22));
+                ui::render(
+                    &mut b,
+                    &d,
+                    &View {
+                        design,
+                        graph,
+                        ..View::default()
+                    },
+                );
+                let skip_legend = if graph == Graph::Heatmap { 2 } else { 0 };
+                let text = lines(&b)[skip_legend..].join("\n");
+                assert_eq!(text.matches("100%").count(), count, "{text}");
+                assert!(text.contains(&format!("C{}", count - 1)));
+                assert!(!text.contains("%C"));
+                if graph == Graph::Heatmap {
+                    assert_eq!(text.matches('▇').count(), count, "{text}");
+                }
+            }
         }
     }
 }

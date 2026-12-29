@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "ptop"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "core-foundation",
  "crossterm",

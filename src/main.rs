@@ -54,8 +54,11 @@ struct Task {
 struct Data {
     model: String,
     history: VecDeque<Point>,
+    history_columns: usize,
+    history_eco: bool,
     half_cell: bool,
     cores: Vec<u8>,
+    core_history: Vec<VecDeque<u8>>,
     thermal: Thermal,
     gpu_mhz: Option<u32>,
     used: u64,
@@ -63,9 +66,33 @@ struct Data {
     swap: u64,
     procs: Vec<Task>,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Graph {
+    #[default]
+    Mirror,
+    Crest,
+    Heatmap,
+}
+impl Graph {
+    fn next(self) -> Self {
+        match self {
+            Self::Mirror => Self::Crest,
+            Self::Crest => Self::Heatmap,
+            Self::Heatmap => Self::Mirror,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mirror => "Mirror",
+            Self::Crest => "Dracula crest",
+            Self::Heatmap => "Core heatmap",
+        }
+    }
+}
 #[derive(Default)]
 struct View {
     design: usize,
+    graph: Graph,
     hide_tasks: bool,
     paused: bool,
     sort_mem: bool,
@@ -146,6 +173,7 @@ impl Monitor {
                 .map_or("Mac", |c| c.brand())
                 .to_string();
         }
+        d.history_eco = v.eco;
         d.record(Point {
             cpu: self.sys.global_cpu_usage().round() as u8,
             gpu: self.sensors.gpu(),
@@ -168,12 +196,38 @@ impl Monitor {
     }
 }
 impl Data {
+    fn keep_width(&mut self, width: u16) {
+        // Keep the widest window's history when a split temporarily shrinks.
+        self.history_columns = self.history_columns.max(usize::from(width));
+    }
+
     fn record(&mut self, point: Point) {
         // Fill the rightmost Braille cell left to right before shifting the graph.
         // The queue length alone stops tracking the phase once it reaches capacity.
         self.half_cell = self.history.is_empty() || !self.half_cell;
-        if self.history.len() == 240 {
+        let columns = self.history_columns.max(120);
+        if self.history.len() == 2 * columns {
             self.history.pop_front();
+        }
+        // One byte per core per Braille column. Finish each pair in place so
+        // the heatmap and GPU plot scroll together, even across a view switch.
+        let restart = self.history.is_empty() || self.core_history.len() != self.cores.len();
+        self.core_history
+            .resize_with(self.cores.len(), VecDeque::new);
+        for (row, &usage) in self.core_history.iter_mut().zip(&self.cores) {
+            if restart {
+                row.clear();
+            }
+            if !self.half_cell
+                && let Some(last) = row.back_mut()
+            {
+                *last = u8::midpoint(*last, usage);
+            } else {
+                if row.len() == columns {
+                    row.pop_front();
+                }
+                row.push_back(usage);
+            }
         }
         self.history.push_back(point);
     }
@@ -272,6 +326,7 @@ impl View {
             Char('q') | Esc => return true,
             Char('?') => self.help = true,
             Char('t') => self.design = (self.design + 1) % 3,
+            Char('g') => self.graph = self.graph.next(),
             Char('p') => {
                 self.hide_tasks = !self.hide_tasks;
                 self.scroll = 0;
@@ -354,7 +409,6 @@ fn run(mut v: View) -> io::Result<()> {
     let mut d = Data::default();
     monitor.update(&mut d, &v, ui::shows_tasks(screen.area(), &v));
     let mut next = Instant::now() + v.interval();
-    let mut history_interval = v.interval();
     loop {
         if !v.paused && Instant::now() >= next {
             // Start a fresh graph after a long pause or a change of timescale.
@@ -362,16 +416,16 @@ fn run(mut v: View) -> io::Result<()> {
             if gap {
                 monitor.processes = None;
             }
-            if history_interval != v.interval() || gap {
+            if d.history_eco != v.eco || gap {
                 monitor.sensors.reset_gpu_interval();
                 monitor.ticks_to_clock = 0;
                 d.history.clear();
-                history_interval = v.interval();
             }
             next = Instant::now() + v.interval();
             monitor.update(&mut d, &v, ui::shows_tasks(screen.area(), &v));
         }
         let area = screen.draw(|b| ui::render(b, &d, &v))?;
+        d.keep_width(area.width);
         // A split can shrink while a modal is open. Hidden controls must not eat keys.
         v.editing &= ui::full(area);
         v.help &= !ui::tiny(area);
@@ -409,8 +463,9 @@ fn run(mut v: View) -> io::Result<()> {
 
 const HELP: &str = "ptop  ·  Apple Silicon system monitor
 
-Usage: ptop [--quiet | --scope] [--eco] [--no-processes] [--once]
+Usage: ptop [--graph STYLE] [--quiet | --scope] [--eco] [--no-processes] [--once]
 
+  --graph STYLE    mirror (default), crest or heatmap
   --quiet          Fine traces and fewer borders
   --scope          Expanded temperature history
   --eco            Sample every 2 seconds, processes every 8 seconds
@@ -419,13 +474,25 @@ Usage: ptop [--quiet | --scope] [--eco] [--no-processes] [--once]
   -h, --help       Show usage
   -V, --version    Show version
 
-Press ? for shortcuts or q to quit.";
+Press g to cycle graphs, ? for shortcuts or q to quit.";
 
 fn main() -> io::Result<()> {
     let mut v = View::default();
     let mut once = !io::stdout().is_terminal() || !io::stdin().is_terminal();
-    for arg in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--graph" => {
+                v.graph = match args.next().as_deref() {
+                    Some("mirror") => Graph::Mirror,
+                    Some("crest") => Graph::Crest,
+                    Some("heatmap") => Graph::Heatmap,
+                    _ => {
+                        eprintln!("ptop: --graph expects mirror, crest or heatmap");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--once" => once = true,
             "--eco" => v.eco = true,
             "--quiet" if v.design == 0 => v.design = 1,

@@ -4,7 +4,7 @@ A lightweight terminal monitor for Apple Silicon Macs. Check chip temperature, f
 
 ![Dracula showing a 96°C hot chip, nominal macOS pressure, fan RPM and average GPU frequency](docs/dracula.png)
 
-*Dracula is the default. The screenshots use synthetic data in Ghostty and predate the fan percentage. A 96°C hotspot can coexist with nominal macOS pressure.*
+*The screenshots use synthetic data in Ghostty and show an earlier layout. The current default pairs the Dracula theme with Mirror graphs. A 96°C hotspot can coexist with nominal macOS pressure.*
 
 ## Install
 
@@ -13,7 +13,7 @@ brew install ryan-voitiskis/ptop/ptop
 ptop
 ```
 
-Press `t` to switch views, `s` to change sort order and `?` for shortcuts.
+Press `g` to cycle graphs, `t` to switch themes, `s` to change sort order and `?` for shortcuts.
 
 The [Homebrew tap](https://github.com/ryan-voitiskis/homebrew-ptop) installs the prebuilt arm64 binary. [GitHub Releases](https://github.com/ryan-voitiskis/ptop/releases) also has the archive and SHA-256 checksum. If you already use [Python ptop](https://github.com/darxtrix/ptop), check `command -v ptop` for a name conflict.
 
@@ -23,7 +23,7 @@ The [Homebrew tap](https://github.com/ryan-voitiskis/homebrew-ptop) installs the
 Use Rust 1.88 or newer and the macOS command line tools on an Apple Silicon Mac.
 
 ```sh
-cargo install --git https://github.com/ryan-voitiskis/ptop --tag v0.2.3 --locked
+cargo install --git https://github.com/ryan-voitiskis/ptop --tag v0.3.0 --locked
 ```
 
 </details>
@@ -50,6 +50,20 @@ At 76 × 22 or larger, CPU and GPU span the top. The left column shows temperatu
 
 At 36 × 16 and above, narrower splits keep the two processor meters, temperatures, memory and network. In the smallest windows the thermal warning comes first. A split that hides the process panel also stops process scans and leaves filter editing mode.
 
+### Processor graphs
+
+Press `g` to cycle these views without resetting history, even while paused. The graph name appears at the top right.
+
+![Mirror, Dracula crest and Core heatmap in the Dracula theme](docs/graphs.png)
+
+*The three views from the v0.3.0 preview, rendered with synthetic history.*
+
+| Graph | Startup option | What to look for |
+| --- | --- | --- |
+| Mirror (default) | `--graph mirror` | CPU rises and GPU falls away from the same zero line. Each side spans 0–100%. When space permits, ticks mark one minute and core meters sit below the graphs. |
+| Dracula crest | `--graph crest` | CPU and GPU rise from separate baselines, with a bright edge above the fill in Dracula. Core meters sit alongside. |
+| Core heatmap | `--graph heatmap` | Each row tracks one core. Brighter green means higher usage. Each cell averages two samples, with the latest reading shown immediately. Short windows wrap cores into groups. |
+
 | Option | View |
 | --- | --- |
 | `--eco` | Sample every two seconds and refresh processes every eight |
@@ -60,7 +74,8 @@ At 36 × 16 and above, narrower splits keep the two processor meters, temperatur
 
 | Key | Action |
 | --- | --- |
-| `t` / `e` | Cycle the three views / toggle eco mode |
+| `g` | Cycle Mirror → Dracula crest → Core heatmap |
+| `t` / `e` | Cycle Dracula, Quiet and Scope / toggle eco mode |
 | `p` / `s` | Toggle the process panel / sort by CPU or memory |
 | `/` | Find a program or PID. Enter keeps the filter, Ctrl-U clears the text and Esc clears the filter. |
 | ↑ ↓ / Page Up / Page Down | Scroll the process list |
@@ -88,7 +103,7 @@ These bands are a visual guide chosen for ptop. They cannot establish Apple’s 
 
 - **Processes** refresh every four seconds by default. CPU is measured between samples and can exceed 100% across cores. A dash indicates a missing baseline or a counter macOS restricts. The MEM column shows resident memory.
 - **Network** combines byte rates for interfaces named `en*`. New interfaces need two samples. Loopback and tunnels are excluded.
-- **History** holds up to 240 samples. Each reading appears immediately. A Braille cell fills left to right before the history shifts, so alternate ticks can update just the newest column. A long pause or a change in sampling interval starts a new graph.
+- **History** grows to fit the widest terminal used in the session. Charts fill from the right as readings arrive. A Braille cell holds two readings, so at one second per sample a 150-column graph fills in five minutes. Shrinking a split preserves the earlier history. A long pause or a change in sampling interval starts a new graph.
 
 Temperature sensors, AppleSMC fan readings, the IOAccelerator load counter and IOReport GPU states use private macOS interfaces. Availability varies by hardware and OS version. Missing readings show a dash or Unavailable. Optional fan and frequency labels disappear when unsupported or when no valid sample is available.
 
@@ -97,6 +112,8 @@ ptop uses native macOS process and network counters. It skips process arguments,
 The layout takes inspiration from [btop](https://github.com/aristocratos/btop). This Rust implementation runs independently and leaves btop’s configuration alone.
 
 ## Performance
+
+On an M5 with a full 273 × 72 dashboard, the final v0.3.0 rendering pass reduced median frame time from 164 to 147 µs in Mirror, 157 to 141 µs in Dracula crest and 180 to 160 µs in Core heatmap. Output byte counts stayed the same. Six paired runs compared the preview with the release code using identical synthetic histories. These timings include drawing, frame comparison and ANSI encoding. They exclude sampling, terminal writes and SSH.
 
 A two-minute comparison of Dracula on macOS 27.3, before and after optimising the v0.2.0 preview. Both builds showed fan speed and GPU frequency at the same refresh intervals. CPU is a percentage of one core.
 
